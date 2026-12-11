@@ -73,6 +73,11 @@ def entities():
     ]
 
 
+def values(board, state):
+    """What *state* gives the device it routes to."""
+    return state_values(board.route(state), state)
+
+
 def test_a_board_becomes_one_device_plus_one_per_controllable():
     b = build_board(INFO, entities())
     assert b.node == "atom-a"
@@ -104,26 +109,26 @@ def test_the_light_reads_in_homecore_terms():
     light = b.devices[0]
     assert set(light.attributes) == {"on", "brightness_pct", "color_rgb", "effect", "transition_ms"}
     s = LightState(key=1, state=True, brightness=0.5, red=1.0, green=0.0, blue=0.25, effect="Rainbow")
-    assert state_values(b.routes[1], s) == {
+    assert values(b, s) == {
         "on": True,
         "brightness_pct": 50,
         "color_rgb": {"r": 255, "g": 0, "b": 64},
         "effect": "Rainbow",
     }
     off = LightState(key=1, state=False, brightness=0.5)
-    assert state_values(b.routes[1], off)["brightness_pct"] == 0
+    assert values(b, off)["brightness_pct"] == 0
     # 1/255, as another client may set it: on, so never 0 % (the vocabulary's rule).
     dim = LightState(key=1, state=True, brightness=1 / 255)
-    assert state_values(b.routes[1], dim)["brightness_pct"] == 1
+    assert values(b, dim)["brightness_pct"] == 1
 
 
 def test_readings_are_converted_to_homecore_units():
     b = build_board(INFO, entities())
-    assert state_values(b.routes[3], SensorState(key=3, state=98.6)) == {"temperature": 37.0}
-    assert state_values(b.routes[4], SensorState(key=4, state=21.25)) == {"room_temp": 21.2}
-    assert state_values(b.routes[4], SensorState(key=4, state=0, missing_state=True)) == {"room_temp": None}
-    assert state_values(b.routes[2], BinarySensorState(key=2, state=True)) == {"button": True}
-    ev = state_values(b.routes[7], Event(key=7, event_type="double"))
+    assert values(b, SensorState(key=3, state=98.6)) == {"temperature": 37.0}
+    assert values(b, SensorState(key=4, state=21.25)) == {"room_temp": 21.2}
+    assert values(b, SensorState(key=4, state=0, missing_state=True)) == {"room_temp": None}
+    assert values(b, BinarySensorState(key=2, state=True)) == {"button": True}
+    ev = values(b, Event(key=7, event_type="double"))
     assert ev["press"] == "double" and ev["press_at"]
 
 
@@ -173,11 +178,11 @@ def test_cover_lock_and_climate():
     ]
     b = build_board(INFO, ents)
     cover, lock, hvac = b.devices
-    assert state_values(b.routes[20], CoverState(key=20, position=0.3))["position"] == 30
+    assert values(b, CoverState(key=20, position=0.3))["position"] == 30
     assert [a["id"] for a in cover.actions] == ["open", "close", "stop"]
     [c] = command_calls(cover, {"action": "close"})
     assert c.kwargs == {"key": 20, "position": 0.0}
-    assert state_values(b.routes[21], LockEntityState(key=21, state=LockState.JAMMED)) == {
+    assert values(b, LockEntityState(key=21, state=LockState.JAMMED)) == {
         "lock_state": "jammed",
         "locked": False,
     }
@@ -186,7 +191,7 @@ def test_cover_lock_and_climate():
     assert hvac.device_type == "thermostat"
     assert hvac.attributes["hvac_mode"]["options"] == ["off", "heat"]
     s = ClimateState(key=22, mode=ClimateMode.HEAT, current_temperature=19.04, target_temperature=21)
-    v = state_values(b.routes[22], s)
+    v = values(b, s)
     assert v["temperature"] == 19.0 and v["setpoint"] == 21 and v["hvac_mode"] == "heat"
     [c] = command_calls(hvac, {"setpoint": 22.5, "hvac_mode": "off"})
     assert c.kwargs == {"key": 22, "target_temperature": 22.5, "mode": ClimateMode.OFF}
@@ -224,7 +229,7 @@ def test_a_thermostat_on_current_firmware_reads_its_features_from_its_flags():
     assert {"temperature", "setpoint", "hvac_action"} <= set(heater)
     assert "heat_setpoint" in hvac and "cool_setpoint" in hvac and "setpoint" not in hvac
     assert "humidity" in hvac
-    v = state_values(b.routes[40], ClimateState(key=40, current_temperature=20.5, target_temperature=21))
+    v = values(b, ClimateState(key=40, current_temperature=20.5, target_temperature=21))
     assert v["temperature"] == 20.5
 
 

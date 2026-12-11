@@ -345,7 +345,7 @@ class BoardLink:
         board = self.board
         if board is None:
             return
-        route = board.routes.get(state.key)
+        route = board.route(state)
         if route is None:
             return
         try:

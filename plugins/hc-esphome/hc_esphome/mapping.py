@@ -26,29 +26,43 @@ from typing import Any
 
 from aioesphomeapi import (
     BinarySensorInfo,
+    BinarySensorState,
     ButtonInfo,
     ClimateAction,
     ClimateFeature,
     ClimateInfo,
     ClimateMode,
+    ClimateState,
     CoverInfo,
+    CoverState,
     DeviceInfo,
     EntityCategory,
     EntityInfo,
+    Event,
     EventInfo,
     FanInfo,
+    FanState,
     LightColorCapability,
     LightInfo,
+    LightState,
     LockCommand,
+    LockEntityState,
     LockInfo,
     LockState,
     NumberInfo,
+    NumberState,
     SelectInfo,
+    SelectState,
     SensorInfo,
+    SensorState,
     SwitchInfo,
+    SwitchState,
     TextInfo,
     TextSensorInfo,
+    TextSensorState,
+    TextState,
     ValveInfo,
+    ValveState,
 )
 from homecore_plugin_sdk import local_id
 
@@ -73,6 +87,24 @@ _DOMAIN_OF: dict[type, str] = {
     SelectInfo: "select",
     TextInfo: "text",
     EventInfo: "event",
+}
+
+#: A state's type → the domain of the entity it is a state of.
+_STATE_DOMAIN: dict[type, str] = {
+    SensorState: "sensor",
+    BinarySensorState: "binary_sensor",
+    TextSensorState: "text_sensor",
+    SwitchState: "switch",
+    LightState: "light",
+    FanState: "fan",
+    CoverState: "cover",
+    ValveState: "valve",
+    LockEntityState: "lock",
+    ClimateState: "climate",
+    NumberState: "number",
+    SelectState: "select",
+    TextState: "text",
+    Event: "event",
 }
 
 #: A sensor's device_class → homeCore's shared name for it.
@@ -217,13 +249,20 @@ class Board:
     node: str
     board: Device
     devices: list[Device]
-    #: entity key → (the device it feeds, its domain, its info, the attribute
-    #: name on the board device, or None on a controllable device).
-    routes: dict[int, tuple[Device, str, EntityInfo, str | None]]
+    #: (domain, sub-device id, entity key) → (the device it feeds, its
+    #: domain, its info, the attribute name on the board device, or None on a
+    #: controllable device). ESPHome's key is a hash of the object id alone,
+    #: so a switch and a fan both called "Fan", or a "Relay" on each of two
+    #: sub-devices, share one: the state's type and device_id tell them apart.
+    routes: dict[tuple[str, int, int], tuple[Device, str, EntityInfo, str | None]]
     skipped: list[str]
 
     def all_devices(self) -> list[Device]:
         return [self.board, *self.devices]
+
+    def route(self, state: Any) -> tuple[Device, str, EntityInfo, str | None] | None:
+        """Where a state goes, or None for an entity not mapped."""
+        return self.routes.get((_STATE_DOMAIN.get(type(state), ""), state.device_id, state.key))
 
 
 def _attr(kind: str, *, writable: bool = False, label: str | None = None,
@@ -262,9 +301,10 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
     title = title or info.friendly_name or info.name
     board = Device(local=node, name=title, device_type="sensor")
     devices: list[Device] = []
-    routes: dict[int, tuple[Device, str, EntityInfo, str | None]] = {}
+    routes: dict[tuple[str, int, int], tuple[Device, str, EntityInfo, str | None]] = {}
     skipped: list[str] = []
     taken: set[str] = set()
+    subs = {d.device_id: d.name for d in info.devices}
 
     def free(*names: str) -> str:
         for n in names:
@@ -280,15 +320,20 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
     for e in entities:
         domain = domain_of(e)
         oid = local_id(e.object_id) or str(e.key)
+        # An entity on a sub-device: its id says which, its name says whose.
+        owner = title
+        if e.device_id:
+            oid = f"{oid}_{e.device_id}"
+            owner = subs.get(e.device_id) or title
         if domain is None:
             skipped.append(f"{type(e).__name__.removesuffix('Info').lower()} {e.name or oid}")
             continue
         if domain in CONTROLLABLE:
-            dev = _controllable(node, title, domain, e, oid)
+            dev = _controllable(node, owner, domain, e, oid)
             devices.append(dev)
-            routes[e.key] = (dev, domain, e, None)
+            routes[(domain, e.device_id, e.key)] = (dev, domain, e, None)
             continue
-        label = e.name or oid
+        label = (f"{owner} {e.name}" if owner != title else e.name) or oid
         cat = e.entity_category
         if domain == "sensor":
             term = SENSOR_TERMS.get(e.device_class)
@@ -328,7 +373,7 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
             board.actions.append({"id": action_id, "label": label, "icon": "button"})
             continue
         board.attr_entities[name] = (domain, e)
-        routes[e.key] = (board, domain, e, name)
+        routes[(domain, e.device_id, e.key)] = (board, domain, e, name)
 
     board.device_type = _board_type(board)
     board.primary = [n for n, a in board.attributes.items() if "category" not in a][:3]
@@ -556,16 +601,16 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
     action = payload.get("action")
     if dev.entity is None:
         return _board_calls(dev, payload, action)
-    e, key = dev.entity, dev.entity.key
+    e, ref = dev.entity, _ref(dev.entity)
     d = dev.domain
     if action is not None:
         if d in ("cover", "valve") and action in ("open", "close", "stop"):
             if action == "stop":
-                return [Call(f"{d}_command", {"key": key, "stop": True})]
-            return [Call(f"{d}_command", {"key": key, "position": 1.0 if action == "open" else 0.0})]
+                return [Call(f"{d}_command", {**ref, "stop": True})]
+            return [Call(f"{d}_command", {**ref, "position": 1.0 if action == "open" else 0.0})]
         if d == "lock" and action in ("lock", "unlock", "open"):
             cmd = {"lock": LockCommand.LOCK, "unlock": LockCommand.UNLOCK, "open": LockCommand.OPEN}[action]
-            return [Call("lock_command", {"key": key, "command": cmd})]
+            return [Call("lock_command", {**ref, "command": cmd})]
         if action == "toggle" and d in ("light", "switch", "fan"):
             raise CommandError("toggle needs the current state; send on: true or false")
         raise CommandError(f"{dev.name} has no action {action!r}")
@@ -577,7 +622,7 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
         raise CommandError("nothing to do")
 
     if d == "light":
-        kw: dict[str, Any] = {"key": key}
+        kw: dict[str, Any] = {**ref}
         if "on" in wanted:
             kw["state"] = bool(wanted["on"])
         if "brightness_pct" in wanted:
@@ -605,9 +650,9 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
             kw["transition_length"] = _clamp(wanted["transition_ms"], 0, 3_600_000) / 1000
         return [Call("light_command", kw)]
     if d == "switch":
-        return [Call("switch_command", {"key": key, "state": bool(wanted["on"])})]
+        return [Call("switch_command", {**ref, "state": bool(wanted["on"])})]
     if d == "fan":
-        kw = {"key": key}
+        kw = {**ref}
         if "on" in wanted:
             kw["state"] = bool(wanted["on"])
         if "speed_pct" in wanted:
@@ -629,17 +674,17 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
             pct = _clamp(wanted["position"], 0, 100)
             if not e.supports_position:
                 pct = 100 if pct >= 50 else 0
-            calls.append(Call(f"{d}_command", {"key": key, "position": pct / 100}))
+            calls.append(Call(f"{d}_command", {**ref, "position": pct / 100}))
         if "tilt_pct" in wanted:
             calls.append(
-                Call("cover_command", {"key": key, "tilt": _clamp(wanted["tilt_pct"], 0, 100) / 100})
+                Call("cover_command", {**ref, "tilt": _clamp(wanted["tilt_pct"], 0, 100) / 100})
             )
         return calls
     if d == "lock":
         cmd = LockCommand.LOCK if wanted["locked"] else LockCommand.UNLOCK
-        return [Call("lock_command", {"key": key, "command": cmd})]
+        return [Call("lock_command", {**ref, "command": cmd})]
     if d == "climate":
-        kw = {"key": key}
+        kw = {**ref}
         if "setpoint" in wanted:
             kw["target_temperature"] = _clamp(wanted["setpoint"], -math.inf, math.inf)
         if "heat_setpoint" in wanted:
@@ -669,7 +714,7 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
         btn = dev.buttons.get(str(action))
         if btn is None:
             raise CommandError(f"{dev.name} has no action {action!r}")
-        return [Call("button_command", {"key": btn.key})]
+        return [Call("button_command", _ref(btn))]
     calls = []
     for name, value in payload.items():
         if name.startswith("_"):
@@ -682,16 +727,22 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
             v = _clamp(value, -math.inf, math.inf)
             if math.isfinite(e.min_value) and math.isfinite(e.max_value):
                 v = _clamp(v, e.min_value, e.max_value)
-            calls.append(Call("number_command", {"key": e.key, "state": v}))
+            calls.append(Call("number_command", {**_ref(e), "state": v}))
         elif domain == "select":
             if value not in e.options:
                 raise CommandError(f"{name} can't be {value!r}")
-            calls.append(Call("select_command", {"key": e.key, "state": str(value)}))
+            calls.append(Call("select_command", {**_ref(e), "state": str(value)}))
         elif domain == "text":
-            calls.append(Call("text_command", {"key": e.key, "state": str(value)}))
+            calls.append(Call("text_command", {**_ref(e), "state": str(value)}))
     if not calls:
         raise CommandError("nothing to do")
     return calls
+
+
+def _ref(e: EntityInfo) -> dict[str, int]:
+    """Which entity a call is for: its key, and the sub-device it is on (the
+    board finds a sub-device's entity only with both)."""
+    return {"key": e.key, "device_id": e.device_id} if e.device_id else {"key": e.key}
 
 
 def _clamp(v: Any, lo: float, hi: float) -> float:

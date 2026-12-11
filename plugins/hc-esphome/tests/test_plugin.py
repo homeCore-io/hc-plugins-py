@@ -9,10 +9,14 @@ import threading
 import pytest
 from aioesphomeapi import (
     DeviceInfo,
+    FanInfo,
+    FanState,
     LightColorCapability,
     LightInfo,
     SensorInfo,
+    SubDeviceInfo,
     SwitchInfo,
+    SwitchState,
 )
 from aioesphomeapi.core import ConnectionNotEstablishedAPIError, TimeoutAPIError
 
@@ -206,3 +210,51 @@ def test_renaming_an_offline_board_renames_its_devices(make_plugin):
     names = {json.loads(m)["name"] for t, m in p.sent if t.endswith("/register")}
     assert names == {"Porch", "Porch LED", "Porch Relay"}
     assert set(dict(p.published("availability")).values()) == {"offline"}
+
+
+def test_entities_sharing_a_key_keep_their_own_states_and_commands(make_plugin):
+    # ESPHome's entity key is a hash of the object id alone: a switch and a
+    # fan both named "Fan" share one, and so do two "Relay"s on two
+    # sub-devices. A state's type and device_id tell them apart, and a
+    # command to a sub-device's entity must name it (device_id), or the
+    # board finds no such entity.
+    info = DeviceInfo(name="atom-b", friendly_name="Atom B", mac_address="AA:BB:CC:DD:EE:01",
+                      devices=[SubDeviceInfo(device_id=11, name="Left"),
+                               SubDeviceInfo(device_id=22, name="Right")])  # fmt: skip
+    ents = [
+        SwitchInfo(object_id="fan", key=7, name="Fan"),
+        FanInfo(object_id="fan", key=7, name="Fan", supports_oscillation=True),
+        SwitchInfo(object_id="relay", key=10, name="Relay", device_id=11),
+        SwitchInfo(object_id="relay", key=10, name="Relay", device_id=22),
+    ]
+    p = make_plugin()
+    rec = p.store.add("10.0.0.6", 6053, KEY, node="atom-b")
+    client = FakeClient(info=info, ents=ents)
+    link = connect(p, rec, client)
+    assert len(link.device_ids) == 5  # the board, two fans, two relays
+    by_entity = {(d.domain, d.entity.device_id): i for i, (_l, d) in p.devices.items() if d.entity}
+    p.sent.clear()
+
+    def run_on_loop(f, *args):
+        async def go():
+            f(*args)
+
+        p._submit(go()).result(timeout=5)
+
+    run_on_loop(client.on_state, SwitchState(key=7, state=True))
+    run_on_loop(client.on_state, FanState(key=7, state=False, oscillating=True))
+    run_on_loop(client.on_state, SwitchState(key=10, device_id=22, state=True))
+    got = {f"esphome.{local}": json.loads(m) for local, m in p.published("state/partial")}
+    assert got == {
+        by_entity[("switch", 0)]: {"on": True},
+        by_entity[("fan", 0)]: {"on": False, "oscillating": True},
+        by_entity[("switch", 22)]: {"on": True},
+    }
+
+    p.on_command(by_entity[("switch", 11)], {"on": True})
+    p.on_command(by_entity[("switch", 0)], {"on": False})
+    run_on_loop(lambda: None)
+    assert client.sent == [
+        ("switch_command", {"key": 10, "device_id": 11, "state": True}),
+        ("switch_command", {"key": 7, "state": False}),
+    ]
