@@ -1,0 +1,148 @@
+"""The plugin around the mapping, with a fake board client and the MQTT
+publishes recorded. Nothing here talks to a network."""
+
+import asyncio
+import json
+import os
+import threading
+
+import pytest
+from aioesphomeapi import (
+    DeviceInfo,
+    LightColorCapability,
+    LightInfo,
+    SensorInfo,
+    SwitchInfo,
+)
+from aioesphomeapi.core import TimeoutAPIError
+
+from hc_esphome.boards import BoardStore
+from hc_esphome.plugin import BoardLink, EspHomePlugin
+
+KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+INFO = DeviceInfo(name="atom-a", friendly_name="Atom A", mac_address="AA:BB:CC:DD:EE:FF",
+                  esphome_version="2026.11.3")  # fmt: skip
+RGB = LightColorCapability.ON_OFF | LightColorCapability.BRIGHTNESS | LightColorCapability.RGB
+
+
+def entities(switch=True):
+    out = [
+        LightInfo(object_id="led", key=1, name="LED", supported_color_modes=[int(RGB)]),
+        SensorInfo(object_id="wifi_signal", key=5, name="Wi-Fi signal", unit_of_measurement="dBm"),
+    ]
+    if switch:
+        out.append(SwitchInfo(object_id="relay", key=10, name="Relay"))
+    return out
+
+
+class FakeClient:
+    """What BoardLink uses of aioesphomeapi's APIClient."""
+
+    def __init__(self, info=INFO, ents=None, fail=None):
+        self.info, self.entities, self.fail = info, entities() if ents is None else ents, fail
+        self.sent = []
+        self.disconnects = 0
+        self.on_state = None
+
+    async def device_info_and_list_entities(self):
+        if self.fail is not None:
+            raise self.fail
+        return self.info, list(self.entities), []
+
+    def subscribe_states(self, cb):
+        self.on_state = cb
+
+    async def disconnect(self, force=False):
+        self.disconnects += 1
+
+    def __getattr__(self, name):
+        if name.endswith("_command"):
+            return lambda **kw: self.sent.append((name, kw))
+        raise AttributeError(name)
+
+
+class Ctx:
+    """A streaming action's context, recorded."""
+
+    def __init__(self):
+        self.events = []
+
+    def progress(self, **kw):
+        self.events.append(("progress", kw))
+
+    def complete(self, data=None):
+        self.events.append(("complete", data))
+
+    def error(self, message):
+        self.events.append(("error", message))
+
+
+class Recorder(EspHomePlugin):
+    def __init__(self, data_dir):
+        super().__init__()
+        self.sent = []
+        self.store = BoardStore(os.path.join(data_dir, "boards.json"))
+
+    def _publish(self, topic, payload, qos=0, retain=False):
+        self.sent.append((topic, payload))
+
+    def published(self, kind):
+        """(device id's local part, payload) of every publish to a device topic of *kind*."""
+        out = []
+        for topic, payload in self.sent:
+            parts = topic.split("/")
+            if parts[:2] == ["homecore", "devices"] and "/".join(parts[4:]) == kind:
+                out.append((parts[3], payload))
+        return out
+
+    def unregistered(self):
+        return sorted(json.loads(p)["device_id"] for t, p in self.sent if t.endswith("/unregister"))
+
+
+@pytest.fixture
+def make_plugin(tmp_path):
+    made = []
+
+    def make():
+        p = Recorder(str(tmp_path))
+        p._loop = asyncio.new_event_loop()
+        threading.Thread(target=p._loop.run_forever, daemon=True).start()
+        made.append(p)
+        return p
+
+    yield make
+    for p in made:
+        p._loop.call_soon_threadsafe(p._loop.stop)
+
+
+def connect(plugin, rec, client):
+    """A board link for *rec*, connected through *client*."""
+    link = BoardLink(plugin, rec)
+    link.client = client
+    plugin.links[rec.id] = link
+    plugin._submit(link._on_connect()).result(timeout=5)
+    return link
+
+
+def test_a_board_connects_and_its_devices_follow(make_plugin):
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    link = connect(p, rec, client)
+    assert link.status == "connected"
+    assert sorted(link.device_ids) == ["esphome.atom-a", "esphome.atom-a_light_led",
+                                       "esphome.atom-a_switch_relay"]  # fmt: skip
+    assert client.on_state is not None
+
+
+def test_a_failure_while_connecting_lets_the_board_try_again(make_plugin):
+    # An exception out of on_connect ends ReconnectLogic's connect task with
+    # the session left up and nothing subscribed: the board would sit at
+    # "connecting" until the plugin restarts. Dropping the session hands it
+    # back to ReconnectLogic, which tries again.
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient(fail=TimeoutAPIError("Timeout waiting for ListEntitiesDoneResponse"))
+    link = connect(p, rec, client)
+    assert client.disconnects == 1
+    assert link.status == "error" and link.error

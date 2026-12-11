@@ -296,6 +296,22 @@ class BoardLink:
 
     async def _on_connect(self) -> None:
         assert self.client is not None
+        try:
+            await self._connected()
+        except Exception as err:
+            # Raised out of here, ReconnectLogic's connect task ends with the
+            # session up and nothing subscribed, and never tries again. Drop
+            # the session instead: it reconnects, as after any disconnect.
+            self.status = "error"
+            self.error = explain(err, self.record.host, self.record.port)
+            logger.warning("Board %s at %s: reading it failed: %s", self.record.node or self.record.id,
+                           self.record.host, self.error,
+                           exc_info=not isinstance(err, APIConnectionError))  # fmt: skip
+            self.plugin.refresh_notices()
+            await self.client.disconnect()
+
+    async def _connected(self) -> None:
+        assert self.client is not None
         info, entities, _services = await self.client.device_info_and_list_entities()
         board = build_board(info, entities, title=self.record.name or None)
         if not self.record.node:
