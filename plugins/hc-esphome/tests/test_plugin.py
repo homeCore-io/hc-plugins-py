@@ -58,6 +58,13 @@ class FakeClient:
 
     async def disconnect(self, force=False):
         self.disconnects += 1
+        if not force and self.silent:
+            # A board gone from the Wi-Fi a moment ago, not yet noticed: the
+            # polite goodbye waits DISCONNECT_RESPONSE_TIMEOUT (10 s) for an
+            # answer that never comes.
+            await asyncio.sleep(10.5)
+
+    silent = False
 
     def __getattr__(self, name):
         if name.endswith("_command"):
@@ -181,6 +188,21 @@ def test_removing_a_board_after_a_restart_removes_its_devices(make_plugin):
     assert again.unregistered() == ["esphome.atom-a", "esphome.atom-a_light_led",
                                     "esphome.atom-a_switch_relay"]  # fmt: skip
     assert out["devices"] == 3
+
+
+def test_removing_a_board_that_just_dropped_off_removes_its_devices(make_plugin):
+    # Unplugged, then removed before the keepalive notices (up to 90 s): the
+    # removal must not wait out a goodbye the board can't answer, and its
+    # devices must go even if stopping it is slow.
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    connect(p, rec, client)
+    client.silent = True
+    out = p._remove_board(rec.id)
+    assert out["devices"] == 3
+    assert p.unregistered() == ["esphome.atom-a", "esphome.atom-a_light_led", "esphome.atom-a_switch_relay"]
+    assert p.store.all() == []
 
 
 def test_an_entity_gone_while_the_plugin_was_down_is_removed(make_plugin):

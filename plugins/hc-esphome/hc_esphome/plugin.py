@@ -292,7 +292,9 @@ class BoardLink:
             await self.logic.stop()
         if self.client is not None:
             try:
-                await self.client.disconnect()
+                # Says goodbye without waiting 10 s for an answer a board that
+                # just dropped off can't give.
+                await self.client.disconnect(force=True)
             except Exception as err:  # noqa: BLE001  # already gone is fine
                 logger.debug("Disconnecting %s: %s", self.record.host, err)
 
@@ -671,7 +673,10 @@ class EspHomePlugin(PluginBase):
         rec = self.store.remove(board_id)
         link = self.links.pop(board_id, None)
         if link is not None:
-            self._submit(link.stop()).result(timeout=10)
+            try:
+                self._submit(link.stop()).result(timeout=10)
+            except Exception as err:  # noqa: BLE001  # its devices go all the same
+                logger.warning("Stopping board %s: %s", rec.node or rec.id, str(err) or type(err).__name__)
             with self._dev_lock:
                 for device_id in link.device_ids:
                     self.devices.pop(device_id, None)
