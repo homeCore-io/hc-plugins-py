@@ -259,7 +259,7 @@ class BoardLink:
         self.info: DeviceInfo | None = None
         self.status = "connecting"
         self.error = ""
-        self.device_ids: set[str] = set()
+        self.device_ids: set[str] = set(record.devices)
 
     def public(self) -> dict:
         out = self.record.public()
@@ -454,6 +454,11 @@ class EspHomePlugin(PluginBase):
             logger.info("Board %s no longer has %s; removing it", board.node, device_id)
             self.unregister_device(device_id)
         link.device_ids = ids
+        if self.store is not None and set(link.record.devices) != ids:
+            try:
+                link.record = self.store.update(link.record.id, devices=sorted(ids))
+            except BoardError:
+                pass  # removed meanwhile
 
     def set_available(self, link: BoardLink, available: bool) -> None:
         for device_id in link.device_ids:

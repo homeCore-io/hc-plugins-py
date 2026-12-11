@@ -34,6 +34,10 @@ class BoardRecord:
     #: The board's ESPHome node name, learned on first connect. A board that
     #: answers with another name is a different board, and is refused.
     node: str = ""
+    #: The homeCore device ids made from it, kept so a restarted plugin can
+    #: still remove them: when the board is removed before it connects, or
+    #: when it comes back without an entity it had.
+    devices: list[str] = field(default_factory=list)
 
     def public(self) -> dict:
         out = asdict(self)
@@ -178,7 +182,7 @@ class BoardStore:
             for b in self._doc.boards:
                 if b.id == board_id:
                     for k, v in changes.items():
-                        if v is not None and k in ("host", "port", "key", "name", "node"):
+                        if v is not None and k in ("host", "port", "key", "name", "node", "devices"):
                             setattr(b, k, v)
                     self._save()
                     return BoardRecord(**asdict(b))

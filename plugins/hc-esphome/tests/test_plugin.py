@@ -161,3 +161,30 @@ def test_a_broker_reconnect_does_not_mark_an_offline_board_online(make_plugin):
     said = dict(p.published("availability"))
     assert set(said) == {"atom-a", "atom-a_light_led", "atom-a_switch_relay"}
     assert set(said.values()) == {"offline"}
+
+
+def test_removing_a_board_after_a_restart_removes_its_devices(make_plugin):
+    # The plugin restarts while the board is unplugged (or its key is
+    # wrong), then the board is removed: its devices must leave homeCore,
+    # though this run never saw it connect.
+    first = make_plugin()
+    rec = first.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    connect(first, rec, FakeClient())
+    again = make_plugin()
+    link = BoardLink(again, again.store.get(rec.id))
+    again.links[rec.id] = link
+    out = again._remove_board(rec.id)
+    assert again.unregistered() == ["esphome.atom-a", "esphome.atom-a_light_led",
+                                    "esphome.atom-a_switch_relay"]  # fmt: skip
+    assert out["devices"] == 3
+
+
+def test_an_entity_gone_while_the_plugin_was_down_is_removed(make_plugin):
+    # Reflashed without its relay while the plugin wasn't running: the relay
+    # leaves homeCore when the board next connects.
+    first = make_plugin()
+    rec = first.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    connect(first, rec, FakeClient())
+    again = make_plugin()
+    connect(again, again.store.get(rec.id), FakeClient(ents=entities(switch=False)))
+    assert again.unregistered() == ["esphome.atom-a_switch_relay"]
