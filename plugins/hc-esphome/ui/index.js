@@ -74,7 +74,12 @@ class EspHomePage extends HTMLElement {
 
 	connectedCallback() {
 		clearInterval(this.#timer);
-		this.#timer = setInterval(() => !this.#form && this.#load(), 8000);
+		// Not while something is being typed: the redraw would wipe it.
+		this.#timer = setInterval(() => !this.#form && !this.#typing() && this.#load(), 8000);
+	}
+
+	#typing() {
+		return this.shadowRoot.activeElement?.matches?.('input') ?? false;
 	}
 	disconnectedCallback() {
 		clearInterval(this.#timer);
