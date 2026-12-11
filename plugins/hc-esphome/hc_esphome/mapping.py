@@ -494,7 +494,8 @@ def _controllable_values(dev: Device, domain: str, info: Any, s: Any) -> dict:
     if domain == "light":
         out["on"] = bool(s.state)
         if "brightness_pct" in a:
-            out["brightness_pct"] = round(s.brightness * 100) if s.state else 0
+            # A light that is on never reports 0 %.
+            out["brightness_pct"] = max(1, round(s.brightness * 100)) if s.state else 0
         if "color_rgb" in a:
             out["color_rgb"] = {"r": round(s.red * 255), "g": round(s.green * 255),
                                 "b": round(s.blue * 255)}  # fmt: skip

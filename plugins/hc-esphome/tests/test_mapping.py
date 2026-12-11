@@ -112,6 +112,9 @@ def test_the_light_reads_in_homecore_terms():
     }
     off = LightState(key=1, state=False, brightness=0.5)
     assert state_values(b.routes[1], off)["brightness_pct"] == 0
+    # 1/255, as another client may set it: on, so never 0 % (the vocabulary's rule).
+    dim = LightState(key=1, state=True, brightness=1 / 255)
+    assert state_values(b.routes[1], dim)["brightness_pct"] == 1
 
 
 def test_readings_are_converted_to_homecore_units():
