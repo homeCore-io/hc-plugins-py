@@ -1,0 +1,198 @@
+import pytest
+from aioesphomeapi import (
+    BinarySensorInfo,
+    BinarySensorState,
+    ButtonInfo,
+    ClimateInfo,
+    ClimateMode,
+    ClimateState,
+    CoverInfo,
+    CoverState,
+    DeviceInfo,
+    EntityCategory,
+    Event,
+    EventInfo,
+    LightColorCapability,
+    LightInfo,
+    LightState,
+    LockCommand,
+    LockEntityState,
+    LockInfo,
+    LockState,
+    NumberInfo,
+    SelectInfo,
+    SensorInfo,
+    SensorState,
+    SwitchInfo,
+)
+
+from hc_esphome.mapping import CommandError, build_board, command_calls, state_values
+
+INFO = DeviceInfo(name="atom-a", friendly_name="Atom A", mac_address="AA:BB:CC:DD:EE:FF",
+                  esphome_version="2026.11.0")  # fmt: skip
+
+RGB = LightColorCapability.ON_OFF | LightColorCapability.BRIGHTNESS | LightColorCapability.RGB
+
+
+def entities():
+    return [
+        LightInfo(
+            object_id="led", key=1, name="LED", supported_color_modes=[int(RGB)], effects=["None", "Rainbow"]
+        ),
+        BinarySensorInfo(object_id="button", key=2, name="Button"),
+        SensorInfo(
+            object_id="chip_temp",
+            key=3,
+            name="Chip temperature",
+            device_class="temperature",
+            unit_of_measurement="°F",
+            accuracy_decimals=1,
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        SensorInfo(
+            object_id="room_temp",
+            key=4,
+            name="Room temperature",
+            device_class="temperature",
+            unit_of_measurement="°C",
+            accuracy_decimals=1,
+        ),
+        SensorInfo(
+            object_id="wifi_signal",
+            key=5,
+            name="WiFi signal",
+            unit_of_measurement="dBm",
+            entity_category=EntityCategory.DIAGNOSTIC,
+        ),
+        ButtonInfo(object_id="restart", key=6, name="Restart"),
+        EventInfo(object_id="press", key=7, name="Press", event_types=["single", "double", "long"]),
+        NumberInfo(object_id="level", key=8, name="Level", min_value=0, max_value=10, step=1),
+        SelectInfo(object_id="mode", key=9, name="Mode", options=["a", "b"]),
+        SwitchInfo(object_id="relay", key=10, name="Relay"),
+    ]
+
+
+def test_a_board_becomes_one_device_plus_one_per_controllable():
+    b = build_board(INFO, entities())
+    assert b.node == "atom-a"
+    assert b.board.local == "atom-a"
+    assert b.board.name == "Atom A"
+    assert [d.local for d in b.devices] == ["atom-a_light_led", "atom-a_switch_relay"]
+    assert [d.name for d in b.devices] == ["Atom A LED", "Atom A Relay"]
+    a = b.board.attributes
+    # The first temperature gets the shared name; the second its own.
+    assert set(a) >= {"temperature", "room_temp", "button", "wifi_signal", "press", "press_at",
+                      "level", "mode"}  # fmt: skip
+    assert a["temperature"]["unit"] == "°C"
+    assert a["temperature"]["category"] == "diagnostic"
+    assert a["level"]["writable"] and a["level"]["max"] == 10
+    assert b.board.actions == [{"id": "press_restart", "label": "Restart", "icon": "button"}]
+    assert b.board.device_type == "temperature_sensor"
+    # Diagnostic readings are not what the board is for.
+    assert "temperature" not in b.board.primary and "room_temp" in b.board.primary
+
+
+def test_a_title_names_the_board_and_its_devices():
+    b = build_board(INFO, entities(), title="Hall")
+    assert b.board.name == "Hall"
+    assert b.devices[0].name == "Hall LED"
+
+
+def test_the_light_reads_in_homecore_terms():
+    b = build_board(INFO, entities())
+    light = b.devices[0]
+    assert set(light.attributes) == {"on", "brightness_pct", "color_rgb", "effect", "transition_ms"}
+    s = LightState(key=1, state=True, brightness=0.5, red=1.0, green=0.0, blue=0.25, effect="Rainbow")
+    assert state_values(b.routes[1], s) == {
+        "on": True,
+        "brightness_pct": 50,
+        "color_rgb": {"r": 255, "g": 0, "b": 64},
+        "effect": "Rainbow",
+    }
+    off = LightState(key=1, state=False, brightness=0.5)
+    assert state_values(b.routes[1], off)["brightness_pct"] == 0
+
+
+def test_readings_are_converted_to_homecore_units():
+    b = build_board(INFO, entities())
+    assert state_values(b.routes[3], SensorState(key=3, state=98.6)) == {"temperature": 37.0}
+    assert state_values(b.routes[4], SensorState(key=4, state=21.25)) == {"room_temp": 21.2}
+    assert state_values(b.routes[4], SensorState(key=4, state=0, missing_state=True)) == {"room_temp": None}
+    assert state_values(b.routes[2], BinarySensorState(key=2, state=True)) == {"button": True}
+    ev = state_values(b.routes[7], Event(key=7, event_type="double"))
+    assert ev["press"] == "double" and ev["press_at"]
+
+
+def test_light_commands():
+    b = build_board(INFO, entities())
+    light = b.devices[0]
+    [c] = command_calls(light, {"brightness_pct": 40})
+    assert c.method == "light_command" and c.kwargs == {"key": 1, "state": True, "brightness": 0.4}
+    [c] = command_calls(light, {"brightness_pct": 0})
+    assert c.kwargs == {"key": 1, "state": False}
+    [c] = command_calls(light, {"color_rgb": {"r": 255, "g": 0, "b": 0}, "transition_ms": 500})
+    assert c.kwargs == {"key": 1, "rgb": (1.0, 0.0, 0.0), "state": True, "transition_length": 0.5}
+    with pytest.raises(CommandError):
+        command_calls(light, {"color_temp": 3000})  # this one has no white channel
+    with pytest.raises(CommandError):
+        command_calls(light, {"color_rgb": {"r": 1}})
+
+
+def test_board_commands():
+    b = build_board(INFO, entities())
+    [c] = command_calls(b.board, {"action": "press_restart"})
+    assert (c.method, c.kwargs) == ("button_command", {"key": 6})
+    [c] = command_calls(b.board, {"level": 99})
+    assert (c.method, c.kwargs) == ("number_command", {"key": 8, "state": 10})
+    with pytest.raises(CommandError):
+        command_calls(b.board, {"mode": "z"})
+    with pytest.raises(CommandError):
+        command_calls(b.board, {"temperature": 3})  # a reading, not a setting
+    [c] = command_calls(b.devices[1], {"on": True})
+    assert (c.method, c.kwargs) == ("switch_command", {"key": 10, "state": True})
+
+
+def test_cover_lock_and_climate():
+    ents = [
+        CoverInfo(object_id="blind", key=20, name="Blind", supports_position=True, supports_stop=True),
+        LockInfo(object_id="door", key=21, name="Door"),
+        ClimateInfo(
+            object_id="hvac",
+            key=22,
+            name="HVAC",
+            supports_current_temperature=True,
+            supported_modes=[ClimateMode.OFF, ClimateMode.HEAT],
+            visual_min_temperature=7,
+            visual_max_temperature=30,
+            visual_target_temperature_step=0.5,
+        ),
+    ]
+    b = build_board(INFO, ents)
+    cover, lock, hvac = b.devices
+    assert state_values(b.routes[20], CoverState(key=20, position=0.3))["position"] == 30
+    assert [a["id"] for a in cover.actions] == ["open", "close", "stop"]
+    [c] = command_calls(cover, {"action": "close"})
+    assert c.kwargs == {"key": 20, "position": 0.0}
+    assert state_values(b.routes[21], LockEntityState(key=21, state=LockState.JAMMED)) == {
+        "lock_state": "jammed",
+        "locked": False,
+    }
+    [c] = command_calls(lock, {"locked": True})
+    assert c.kwargs == {"key": 21, "command": LockCommand.LOCK}
+    assert hvac.device_type == "thermostat"
+    assert hvac.attributes["hvac_mode"]["options"] == ["off", "heat"]
+    s = ClimateState(key=22, mode=ClimateMode.HEAT, current_temperature=19.04, target_temperature=21)
+    v = state_values(b.routes[22], s)
+    assert v["temperature"] == 19.0 and v["setpoint"] == 21 and v["hvac_mode"] == "heat"
+    [c] = command_calls(hvac, {"setpoint": 22.5, "hvac_mode": "off"})
+    assert c.kwargs == {"key": 22, "target_temperature": 22.5, "mode": ClimateMode.OFF}
+    with pytest.raises(CommandError):
+        command_calls(hvac, {"hvac_mode": "cool"})
+
+
+def test_entities_it_does_not_map_yet_are_listed():
+    from aioesphomeapi import MediaPlayerInfo
+
+    b = build_board(INFO, [MediaPlayerInfo(object_id="spk", key=30, name="Speaker")])
+    assert b.skipped == ["mediaplayer Speaker"]
+    assert b.devices == []

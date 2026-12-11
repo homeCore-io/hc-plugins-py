@@ -1,0 +1,289 @@
+// hc-esphome's page (slot plugin.page): the boards added, how each is doing,
+// and adding, changing or removing one. Plain JS, no build step.
+//
+// A board's key goes to the plugin and never comes back: the page only knows
+// whether a board has one.
+
+const DOCS = 'https://homecore.io/docs/plugins/esphome';
+
+const CSS = `
+:host { display: block; }
+.page { display: flex; flex-direction: column; gap: 18px; }
+.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.top h2 { margin: 0; font-size: 20px; }
+.boards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.board { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.board .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.board b { font-size: 16px; }
+.facts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
+.err { color: var(--alert, #b42318); font-size: 14px; margin: 0; }
+form { display: grid; gap: 10px; padding: 16px; max-width: 520px; }
+form label { display: grid; gap: 4px; font-size: 14px; font-weight: 600; }
+form input { height: 38px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line, #ccc);
+	background: var(--surface, #fff); color: var(--ink, #111); font: inherit; }
+.two { display: grid; grid-template-columns: 1fr 110px; gap: 10px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.said { font-size: 14px; }
+.found { padding: 8px 16px; }
+.found .line { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0;
+	border-top: 1px solid var(--card-line, #e5e5e5); }
+.found .line:first-child { border-top: none; }
+a { color: var(--accent, #9a4a07); }
+`;
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const TAG = { connected: ['good', 'Connected'], connecting: ['', 'Connecting'], offline: ['warn', 'Offline'], error: ['bad', 'Not connecting'] };
+
+class EspHomePage extends HTMLElement {
+	#host;
+	#boards = [];
+	#discovery = false;
+	#error = '';
+	#form = null; // { id?, name, host, port, key } while adding or changing
+	#busy = '';
+	#said = '';
+	#bad = false;
+	#found = null;
+	#timer;
+	#unsub;
+
+	constructor() {
+		super();
+		this.attachShadow({ mode: 'open' });
+	}
+
+	set host(h) {
+		if (this.#host === h) return;
+		this.#host = h;
+		const own = new CSSStyleSheet();
+		own.replaceSync(CSS);
+		this.shadowRoot.adoptedStyleSheets = h?.theme?.sheet ? [h.theme.sheet, own] : [own];
+		this.shadowRoot.addEventListener('click', (e) => this.#click(e));
+		this.shadowRoot.addEventListener('submit', (e) => {
+			e.preventDefault();
+			this.#save();
+		});
+		this.#load();
+	}
+	get host() {
+		return this.#host;
+	}
+
+	connectedCallback() {
+		clearInterval(this.#timer);
+		this.#timer = setInterval(() => !this.#form && this.#load(), 8000);
+	}
+	disconnectedCallback() {
+		clearInterval(this.#timer);
+		this.#unsub?.();
+	}
+
+	get #admin() {
+		return !!this.#host?.me?.isAdmin;
+	}
+
+	async #load() {
+		if (!this.#host) return;
+		const r = await this.#host.query('boards');
+		if (!r.ok || r.data?.status === 'error') this.#error = (r.ok ? r.data.error : r.error) || 'The plugin did not answer.';
+		else {
+			this.#error = '';
+			this.#boards = r.data.boards ?? [];
+			this.#discovery = !!r.data.discovery;
+		}
+		this.#draw();
+	}
+
+	/** A streaming action, followed to its end; resolves with the end event. */
+	async #stream(action, params, onProgress) {
+		const h = this.#host;
+		if (!h.stream) {
+			const r = await h.action(action, params);
+			return r.ok ? { stage: 'complete', data: r.data } : { stage: 'error', message: r.error };
+		}
+		const items = [];
+		const run = h.stream(action, params, (e) => {
+			if (e.stage === 'progress') onProgress?.(e.message);
+			if (e.stage === 'item' && e.data) items.push(e.data);
+		});
+		const end = await run.done;
+		end.items = items;
+		return end;
+	}
+
+	#click(e) {
+		const b = e.target.closest('button[data-do]');
+		if (!b) return;
+		const id = b.dataset.id;
+		const board = this.#boards.find((x) => x.id === id);
+		switch (b.dataset.do) {
+			case 'add':
+				this.#form = { name: '', host: '', port: 6053, key: '' };
+				this.#said = '';
+				break;
+			case 'add-found': {
+				const f = this.#found?.[Number(b.dataset.i)];
+				this.#form = { name: f?.name ?? '', host: f?.host ?? '', port: f?.port ?? 6053, key: '' };
+				this.#said = '';
+				break;
+			}
+			case 'change':
+				this.#form = { id, name: board?.name ?? '', host: board?.host ?? '', port: board?.port ?? 6053, key: '' };
+				this.#said = '';
+				break;
+			case 'cancel':
+				this.#form = null;
+				this.#said = '';
+				break;
+			case 'remove':
+				return this.#remove(board);
+			case 'discovery':
+				return this.#setDiscovery(!this.#discovery);
+			case 'discover':
+				return this.#discover();
+		}
+		this.#draw();
+	}
+
+	#read() {
+		const f = this.shadowRoot.querySelector('form');
+		const v = (n) => f.querySelector(`[name=${n}]`)?.value.trim() ?? '';
+		return { name: v('name'), host: v('host'), port: Number(v('port')) || 6053, key: v('key') };
+	}
+
+	async #save() {
+		const v = this.#read();
+		const editing = this.#form?.id;
+		this.#form = { ...this.#form, ...v };
+		if (!v.host) return this.#say('Give the board\'s address.');
+		if (!editing && !v.key) return this.#say('Give the board\'s encryption key, from api: encryption: key: in its YAML.');
+		this.#busy = editing ? 'Saving…' : 'Connecting…';
+		this.#said = '';
+		this.#draw();
+		const params = { host: v.host, port: v.port, name: v.name };
+		if (v.key) params.key = v.key;
+		if (editing) params.id = editing;
+		const end = await this.#stream(editing ? 'update_board' : 'add_board', params, (m) => {
+			this.#busy = m || this.#busy;
+			this.#draw();
+		});
+		this.#busy = '';
+		if (end.stage === 'complete' && end.data?.status !== 'error') {
+			this.#form = null;
+			this.#bad = false;
+			this.#said = editing ? 'Saved.' : `Added ${end.data?.board_name ?? 'the board'}. Its devices appear in homeCore as it reports.`;
+			await this.#load();
+			return;
+		}
+		this.#say(end.message || end.data?.error || 'That didn\'t work.');
+	}
+
+	#say(text, bad = true) {
+		this.#said = text;
+		this.#bad = bad;
+		this.#busy = '';
+		this.#draw();
+	}
+
+	async #remove(board) {
+		if (!board) return;
+		const who = board.name || board.board_name || board.host;
+		const ok = await this.#host.ui.confirm({
+			title: `Remove ${who}?`,
+			body: 'The board itself is not changed, and you can add it again.',
+			lost: [`Its ${board.devices} device${board.devices === 1 ? '' : 's'} in homeCore`, 'Automations using them stop working'],
+			go: 'Remove',
+			danger: true
+		});
+		if (!ok) return;
+		const r = await this.#host.action('remove_board', { id: board.id });
+		this.#bad = !r.ok || r.data?.status === 'error';
+		this.#said = !r.ok || r.data?.status === 'error' ? (r.ok ? r.data.error : r.error) : `Removed ${who}.`;
+		await this.#load();
+	}
+
+	async #setDiscovery(on) {
+		const r = await this.#host.action('set_discovery', { enabled: on });
+		this.#bad = !r.ok;
+		if (!r.ok) this.#said = r.error;
+		this.#found = null;
+		await this.#load();
+	}
+
+	async #discover() {
+		this.#busy = 'Listening for boards…';
+		this.#found = null;
+		this.#draw();
+		const end = await this.#stream('discover', {});
+		this.#busy = '';
+		if (end.stage === 'complete') this.#found = end.items ?? [];
+		else this.#bad = true;
+		if (end.stage !== 'complete') this.#said = end.message || 'Looking for boards didn\'t work.';
+		this.#draw();
+	}
+
+	#draw() {
+		const admin = this.#admin;
+		const boards = this.#boards;
+		const f = this.#form;
+		const editing = f?.id;
+		this.shadowRoot.innerHTML = `
+<div class="page">
+	<div class="top">
+		<div>
+			<h2>ESPHome boards</h2>
+			<span class="hc-quiet">${boards.length ? `${boards.length} board${boards.length === 1 ? '' : 's'} · ${boards.filter((b) => b.status === 'connected').length} connected` : 'None added yet'} · <a href="${DOCS}" target="_blank" rel="noopener">How to add one</a></span>
+		</div>
+		${admin ? `<span class="row">
+			${this.#discovery ? '<button class="hc-pill" data-do="discover">Look for boards</button>' : ''}
+			<button class="hc-pill go" data-do="add">Add a board</button>
+		</span>` : ''}
+	</div>
+	${this.#error ? `<p class="err">${esc(this.#error)}</p>` : ''}
+	${this.#busy ? `<p class="said hc-quiet">${esc(this.#busy)}</p>` : ''}
+	${this.#said ? `<p class="said${this.#bad ? ' err' : ''}">${esc(this.#said)}</p>` : ''}
+	${f ? `<form class="hc-card" autocomplete="off">
+		<b>${editing ? 'Change the board' : 'Add a board'}</b>
+		<label>Name <span class="hc-quiet">(optional; the board's own name otherwise)</span><input name="name" maxlength="64" value="${esc(f.name)}"></label>
+		<div class="two">
+			<label>Address<input name="host" placeholder="192.168.1.40" value="${esc(f.host)}" required></label>
+			<label>Port<input name="port" inputmode="numeric" value="${esc(f.port)}"></label>
+		</div>
+		<label>Encryption key <span class="hc-quiet">${editing ? '(leave empty to keep it)' : '(api: encryption: key: in its YAML)'}</span>
+			<input name="key" type="password" autocomplete="new-password" spellcheck="false" value="${esc(f.key)}"></label>
+		<div class="row">
+			<button class="hc-pill go" type="submit" ${this.#busy ? 'disabled' : ''}>${editing ? 'Save' : 'Connect and add'}</button>
+			<button class="hc-pill" type="button" data-do="cancel">Cancel</button>
+		</div>
+	</form>` : ''}
+	${this.#found ? `<div class="hc-card found">
+		${this.#found.length ? this.#found.map((x, i) => `<div class="line">
+			<span><b>${esc(x.name)}</b> <span class="hc-quiet">${esc(x.host)}:${esc(x.port)}${x.version ? ` · ESPHome ${esc(x.version)}` : ''}${x.encrypted ? '' : ' · no encryption key set'}</span></span>
+			${x.added ? '<span class="hc-tag">Added</span>' : `<button class="hc-pill" data-do="add-found" data-i="${i}">Add</button>`}
+		</div>`).join('') : '<p class="hc-quiet">No boards answered. The plugin runtime may not be on the host\'s network; add boards by address instead.</p>'}
+	</div>` : ''}
+	<div class="boards">
+		${boards.map((b) => {
+			const [tone, word] = TAG[b.status] ?? ['', b.status];
+			return `<div class="hc-card board">
+				<div class="head"><b>${esc(b.name || b.board_name || b.host)}</b><span class="hc-tag ${tone}">${word}</span></div>
+				<div class="facts hc-quiet">
+					<span>${esc(b.host)}:${esc(b.port)}</span>
+					${b.node ? `<span>${esc(b.node)}</span>` : ''}
+					${b.model ? `<span>${esc(b.model)}</span>` : ''}
+					${b.esphome_version ? `<span>ESPHome ${esc(b.esphome_version)}</span>` : ''}
+					<span>${b.devices} device${b.devices === 1 ? '' : 's'}</span>
+				</div>
+				${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}
+				${b.skipped?.length ? `<span class="hc-quiet">Not shown in homeCore yet: ${esc(b.skipped.join(', '))}</span>` : ''}
+				${admin ? `<div class="row"><button class="hc-pill" data-do="change" data-id="${esc(b.id)}">Change</button><button class="hc-pill danger" data-do="remove" data-id="${esc(b.id)}">Remove</button></div>` : ''}
+			</div>`;
+		}).join('')}
+	</div>
+	${admin ? `<label class="row hc-quiet"><button class="hc-pill" data-do="discovery">${this.#discovery ? 'Stop finding boards on the network' : 'Find boards on the network (mDNS)'}</button>
+		<span>${this.#discovery ? 'On. Needs the plugin runtime on the host\'s network.' : 'Off. Boards are added by address.'}</span></label>` : ''}
+</div>`;
+	}
+}
+
+if (!customElements.get('hc-esphome-page')) customElements.define('hc-esphome-page', EspHomePage);

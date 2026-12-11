@@ -1,0 +1,81 @@
+# Board A, "realistic": an M5Stack AtomS3 Lite as a small real device.
+# Its LED (a colour light), its button (a binary sensor and a press event),
+# and the board's own readings. Keys and Wi-Fi come from secrets.yaml.
+esphome:
+  name: atom-a
+  friendly_name: Atom A
+
+esp32:
+  board: m5stack-atoms3
+  framework:
+    type: esp-idf
+
+logger:
+
+# The native API homeCore talks to. ESPHome requires an encryption key.
+api:
+  encryption:
+    key: !secret api_key_atom_a
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+light:
+  - platform: esp32_rmt_led_strip
+    name: LED
+    id: led
+    pin: GPIO35
+    num_leds: 1
+    rgb_order: GRB
+    chipset: ws2812
+    effects:
+      - pulse:
+      - rainbow:
+
+event:
+  - platform: template
+    name: Press
+    id: press
+    event_types: [single, double, long]
+
+binary_sensor:
+  - platform: gpio
+    name: Button
+    pin:
+      number: GPIO41
+      inverted: true
+    on_multi_click:
+      - timing:
+          - ON for at most 0.5s
+          - OFF for at least 0.4s
+        then:
+          - event.trigger: { id: press, event_type: single }
+      - timing:
+          - ON for at most 0.5s
+          - OFF for at most 0.4s
+          - ON for at most 0.5s
+          - OFF for at least 0.2s
+        then:
+          - event.trigger: { id: press, event_type: double }
+      - timing:
+          - ON for at least 1s
+        then:
+          - event.trigger: { id: press, event_type: long }
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    update_interval: 60s
+  - platform: uptime
+    name: Uptime
+  - platform: internal_temperature
+    name: Chip temperature
+
+button:
+  - platform: restart
+    name: Restart
