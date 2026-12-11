@@ -257,6 +257,8 @@ class BoardLink:
         self.logic: ReconnectLogic | None = None
         self.board: Board | None = None
         self.info: DeviceInfo | None = None
+        #: The entities it reported when it last connected.
+        self.entities: list = []
         self.status = "connecting"
         self.error = ""
         self.device_ids: set[str] = set(record.devices)
@@ -316,7 +318,7 @@ class BoardLink:
         board = build_board(info, entities, title=self.record.name or None)
         if not self.record.node:
             self.record = self.plugin.store.update(self.record.id, node=board.node)
-        self.info, self.board = info, board
+        self.info, self.board, self.entities = info, board, entities
         self.status, self.error = "connected", ""
         logger.info("Board %s connected at %s (ESPHome %s, %d entities)",
                     board.node, self.record.host, info.esphome_version, len(entities))  # fmt: skip
@@ -655,10 +657,9 @@ class EspHomePlugin(PluginBase):
                 return
             old.record = rec
             if old.info is not None and old.board is not None:
-                # A new name: the same devices, renamed.
-                assert old.client is not None
-                _info, entities, _s = await old.client.device_info_and_list_entities()
-                old.board = build_board(old.info, entities, title=rec.name or None)
+                # A new name: the same devices, renamed, from what the board
+                # reported last (it needn't be connected).
+                old.board = build_board(old.info, old.entities, title=rec.name or None)
                 self.declare(old)
 
         self._submit(restart()).result(timeout=20)

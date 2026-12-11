@@ -14,7 +14,7 @@ from aioesphomeapi import (
     SensorInfo,
     SwitchInfo,
 )
-from aioesphomeapi.core import TimeoutAPIError
+from aioesphomeapi.core import ConnectionNotEstablishedAPIError, TimeoutAPIError
 
 from hc_esphome.boards import BoardStore
 from hc_esphome.plugin import BoardLink, EspHomePlugin
@@ -188,3 +188,21 @@ def test_an_entity_gone_while_the_plugin_was_down_is_removed(make_plugin):
     again = make_plugin()
     connect(again, again.store.get(rec.id), FakeClient(ents=entities(switch=False)))
     assert again.unregistered() == ["esphome.atom-a_switch_relay"]
+
+
+def test_renaming_an_offline_board_renames_its_devices(make_plugin):
+    # The name is the only change, so nothing needs the board: its devices
+    # are renamed from what it reported last, and the page hears "saved".
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    link = connect(p, rec, client)
+    p._submit(link._on_disconnect(False)).result(timeout=5)
+    client.fail = ConnectionNotEstablishedAPIError("Not connected to atom-a!")
+    p.sent.clear()
+    ctx = Ctx()
+    p._update_board({"id": rec.id, "name": "Porch"}, ctx)
+    assert ctx.events[-1][0] == "complete"
+    names = {json.loads(m)["name"] for t, m in p.sent if t.endswith("/register")}
+    assert names == {"Porch", "Porch LED", "Porch Relay"}
+    assert set(dict(p.published("availability")).values()) == {"offline"}
