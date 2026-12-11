@@ -159,6 +159,57 @@ def test_a_failure_while_connecting_lets_the_board_try_again(make_plugin):
     assert link.status == "error" and link.error
 
 
+def test_a_failure_while_connecting_is_retried_by_the_real_reconnect_logic(make_plugin, monkeypatch):
+    # The same, through aioesphomeapi's own ReconnectLogic: the disconnect
+    # made inside its connect callback must not deadlock on its lock, and a
+    # second attempt must follow and succeed.
+    import time
+
+    from aioesphomeapi import APIClient, reconnect_logic
+    from aioesphomeapi.util import create_eager_task
+
+    from hc_esphome import plugin as plugin_mod
+
+    monkeypatch.setattr(reconnect_logic, "EXPECTED_DISCONNECT_COOLDOWN", 0.05)
+    reads = []
+
+    class Wire(APIClient):
+        """A client whose connection is pretend; ReconnectLogic is real."""
+
+        async def start_resolve_host(self, on_stop=None, log_errors=True):
+            self._fake_stop = on_stop
+
+        async def start_connection(self):
+            pass
+
+        async def finish_connection(self, login=False):
+            pass
+
+        async def device_info_and_list_entities(self):
+            reads.append(1)
+            if len(reads) == 1:
+                raise TimeoutAPIError("Timeout waiting for ListEntitiesDoneResponse")
+            return INFO, entities(), []
+
+        def subscribe_states(self, cb):
+            pass
+
+        async def disconnect(self, force=False):
+            stop, self._fake_stop = self._fake_stop, None
+            if stop is not None:
+                create_eager_task(stop(True))
+
+    monkeypatch.setattr(plugin_mod, "APIClient", Wire)
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    link = p._submit(p._start_link(rec)).result(timeout=5)
+    deadline = time.monotonic() + 5
+    while link.status != "connected" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(reads) == 2 and link.status == "connected"
+    p._submit(link.logic.stop()).result(timeout=5)
+
+
 def test_a_broker_reconnect_does_not_mark_an_offline_board_online(make_plugin):
     # Core restarts while a board is unplugged: the plugin says its devices
     # again on the new connection, and they must still read offline.
