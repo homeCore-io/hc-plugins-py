@@ -337,8 +337,11 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
         cat = e.entity_category
         if domain == "sensor":
             term = SENSOR_TERMS.get(e.device_class)
-            name = free(term, oid) if term else free(oid, f"{oid}_{domain}")
-            unit = _TERM_UNIT.get(name) or e.unit_of_measurement or None
+            # A diagnostic reading (the chip's own temperature) keeps its own
+            # name: `temperature` is the temperature *here*.
+            shared = term if cat != EntityCategory.DIAGNOSTIC else None
+            name = free(shared, oid) if shared else free(oid, f"{oid}_{domain}")
+            unit = _TERM_UNIT.get(term) or e.unit_of_measurement or None
             board.attributes[name] = _attr("float", label=label, unit=unit, category=cat)
         elif domain == "binary_sensor":
             term = BINARY_TERMS.get(e.device_class)
@@ -519,7 +522,7 @@ def _board_value(dev: Device, domain: str, info: EntityInfo, name: str, state: A
     if domain == "sensor":
         places = info.accuracy_decimals if info.accuracy_decimals >= 0 else None
         v = _num(state.state)
-        conv = _CONVERT.get(name, {}).get(info.unit_of_measurement)
+        conv = _CONVERT.get(SENSOR_TERMS.get(info.device_class), {}).get(info.unit_of_measurement)
         if v is not None and conv is not None:
             v = conv(v)
             places = None if places is None else max(places, 1)
@@ -676,9 +679,7 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
                 pct = 100 if pct >= 50 else 0
             calls.append(Call(f"{d}_command", {**ref, "position": pct / 100}))
         if "tilt_pct" in wanted:
-            calls.append(
-                Call("cover_command", {**ref, "tilt": _clamp(wanted["tilt_pct"], 0, 100) / 100})
-            )
+            calls.append(Call("cover_command", {**ref, "tilt": _clamp(wanted["tilt_pct"], 0, 100) / 100}))
         return calls
     if d == "lock":
         cmd = LockCommand.LOCK if wanted["locked"] else LockCommand.UNLOCK

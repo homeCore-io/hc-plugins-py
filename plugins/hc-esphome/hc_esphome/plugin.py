@@ -577,6 +577,11 @@ class EspHomePlugin(PluginBase):
     def _add_board(self, params: dict, ctx: StreamContext) -> None:
         assert self.store is not None
         host, port = check_host(params.get("host", "")), check_port(params.get("port"))
+        if host.endswith(".local") and not self.store.discovery:
+            raise BoardError(
+                f"{host} needs mDNS to find, and finding boards on the network is off; "
+                "give the board's IP address (a fixed one, from your router, is best)"
+            )
         key = check_key(params.get("key", ""))
         name = str(params.get("name") or "").strip()
         ctx.progress(percent=10, message=f"Connecting to {host}:{port}")

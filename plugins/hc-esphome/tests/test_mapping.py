@@ -86,16 +86,18 @@ def test_a_board_becomes_one_device_plus_one_per_controllable():
     assert [d.local for d in b.devices] == ["atom-a_light_led", "atom-a_switch_relay"]
     assert [d.name for d in b.devices] == ["Atom A LED", "Atom A Relay"]
     a = b.board.attributes
-    # The first temperature gets the shared name; the second its own.
-    assert set(a) >= {"temperature", "room_temp", "button", "wifi_signal", "press", "press_at",
+    # The room's temperature gets the shared name; the chip's (diagnostic)
+    # keeps its own, still in °C.
+    assert set(a) >= {"temperature", "chip_temp", "button", "wifi_signal", "press", "press_at",
                       "level", "mode"}  # fmt: skip
-    assert a["temperature"]["unit"] == "°C"
-    assert a["temperature"]["category"] == "diagnostic"
+    assert a["chip_temp"]["unit"] == "°C"
+    assert a["chip_temp"]["category"] == "diagnostic"
+    assert "category" not in a["temperature"]
     assert a["level"]["writable"] and a["level"]["max"] == 10
     assert b.board.actions == [{"id": "press_restart", "label": "Restart", "icon": "button"}]
     assert b.board.device_type == "temperature_sensor"
     # Diagnostic readings are not what the board is for.
-    assert "temperature" not in b.board.primary and "room_temp" in b.board.primary
+    assert "chip_temp" not in b.board.primary and "temperature" in b.board.primary
 
 
 def test_a_title_names_the_board_and_its_devices():
@@ -124,9 +126,9 @@ def test_the_light_reads_in_homecore_terms():
 
 def test_readings_are_converted_to_homecore_units():
     b = build_board(INFO, entities())
-    assert values(b, SensorState(key=3, state=98.6)) == {"temperature": 37.0}
-    assert values(b, SensorState(key=4, state=21.25)) == {"room_temp": 21.2}
-    assert values(b, SensorState(key=4, state=0, missing_state=True)) == {"room_temp": None}
+    assert values(b, SensorState(key=3, state=98.6)) == {"chip_temp": 37.0}
+    assert values(b, SensorState(key=4, state=21.25)) == {"temperature": 21.2}
+    assert values(b, SensorState(key=4, state=0, missing_state=True)) == {"temperature": None}
     assert values(b, BinarySensorState(key=2, state=True)) == {"button": True}
     ev = values(b, Event(key=7, event_type="double"))
     assert ev["press"] == "double" and ev["press_at"]
