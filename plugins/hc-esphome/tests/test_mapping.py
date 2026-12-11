@@ -3,6 +3,7 @@ from aioesphomeapi import (
     BinarySensorInfo,
     BinarySensorState,
     ButtonInfo,
+    ClimateFeature,
     ClimateInfo,
     ClimateMode,
     ClimateState,
@@ -188,6 +189,27 @@ def test_cover_lock_and_climate():
     assert c.kwargs == {"key": 22, "target_temperature": 22.5, "mode": ClimateMode.OFF}
     with pytest.raises(CommandError):
         command_calls(hvac, {"hvac_mode": "cool"})
+
+
+def test_a_thermostat_on_current_firmware_reads_its_features_from_its_flags():
+    # API 1.13+ says what a climate supports in feature_flags; the old
+    # supports_* booleans are deprecated (aioesphomeapi's own
+    # supported_feature_flags_compat reads the flags from 1.13 on).
+    F = ClimateFeature
+    common = {"supported_modes": [ClimateMode.OFF, ClimateMode.HEAT], "visual_min_temperature": 7,
+              "visual_max_temperature": 30, "visual_target_temperature_step": 0.5}  # fmt: skip
+    one = ClimateInfo(object_id="heater", key=40, name="Heater",
+                      feature_flags=F.SUPPORTS_CURRENT_TEMPERATURE | F.SUPPORTS_ACTION, **common)  # fmt: skip
+    two = ClimateInfo(object_id="hvac", key=41, name="HVAC",
+                      feature_flags=F.REQUIRES_TWO_POINT_TARGET_TEMPERATURE | F.SUPPORTS_CURRENT_HUMIDITY,
+                      **common)  # fmt: skip
+    b = build_board(INFO, [one, two])
+    heater, hvac = (d.attributes for d in b.devices)
+    assert {"temperature", "setpoint", "hvac_action"} <= set(heater)
+    assert "heat_setpoint" in hvac and "cool_setpoint" in hvac and "setpoint" not in hvac
+    assert "humidity" in hvac
+    v = state_values(b.routes[40], ClimateState(key=40, current_temperature=20.5, target_temperature=21))
+    assert v["temperature"] == 20.5
 
 
 def test_entities_it_does_not_map_yet_are_listed():

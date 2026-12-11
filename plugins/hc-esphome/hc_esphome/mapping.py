@@ -28,6 +28,7 @@ from aioesphomeapi import (
     BinarySensorInfo,
     ButtonInfo,
     ClimateAction,
+    ClimateFeature,
     ClimateInfo,
     ClimateMode,
     CoverInfo,
@@ -396,27 +397,45 @@ def _controllable(node: str, title: str, domain: str, e: EntityInfo, oid: str) -
             dev.actions.append({"id": "open", "label": "Open the door"})
     elif domain == "climate":
         dev.device_type = "thermostat"
-        if e.supports_current_temperature:
+        flags = _climate_flags(e)
+        if flags & ClimateFeature.SUPPORTS_CURRENT_TEMPERATURE:
             a["temperature"] = _attr("float", unit="°C")
         lo, hi = e.visual_min_temperature, e.visual_max_temperature
         step = e.visual_target_temperature_step or None
-        if e.supports_two_point_target_temperature:
+        if not flags & ClimateFeature.REQUIRES_TWO_POINT_TARGET_TEMPERATURE:
+            a["setpoint"] = _attr("float", writable=True, unit="°C", min=lo, max=hi, step=step)
+        if flags & (ClimateFeature.SUPPORTS_TWO_POINT_TARGET_TEMPERATURE
+                    | ClimateFeature.REQUIRES_TWO_POINT_TARGET_TEMPERATURE):  # fmt: skip
             a["heat_setpoint"] = _attr("float", writable=True, unit="°C", min=lo, max=hi, step=step)
             a["cool_setpoint"] = _attr("float", writable=True, unit="°C", min=lo, max=hi, step=step)
-        else:
-            a["setpoint"] = _attr("float", writable=True, unit="°C", min=lo, max=hi, step=step)
         modes = [_HVAC_MODE[m] for m in e.supported_modes if m in _HVAC_MODE]
         if modes:
             a["hvac_mode"] = _attr("enum", writable=True, options=modes)
-        if e.supports_action:
+        if flags & ClimateFeature.SUPPORTS_ACTION:
             a["hvac_action"] = _attr("enum", options=list(_HVAC_ACTION.values()))
-        if e.supports_current_humidity:
+        if flags & ClimateFeature.SUPPORTS_CURRENT_HUMIDITY:
             a["humidity"] = _attr("float", unit="%")
         fans = [m.name.lower() for m in e.supported_fan_modes] + list(e.supported_custom_fan_modes)
         if fans:
             a["fan_mode"] = _attr("enum", writable=True, options=fans)
         dev.primary = [n for n in ("temperature", "setpoint", "hvac_mode") if n in a]
     return dev
+
+
+def _climate_flags(e: ClimateInfo) -> int:
+    """What a climate supports. Firmware on API 1.13+ says it in
+    ``feature_flags`` (the ``supports_*`` booleans are deprecated there);
+    older firmware only in the booleans, as aioesphomeapi's compat maps them."""
+    flags = e.feature_flags
+    if e.supports_current_temperature:
+        flags |= ClimateFeature.SUPPORTS_CURRENT_TEMPERATURE
+    if e.supports_two_point_target_temperature:
+        flags |= ClimateFeature.REQUIRES_TWO_POINT_TARGET_TEMPERATURE
+    if e.supports_current_humidity:
+        flags |= ClimateFeature.SUPPORTS_CURRENT_HUMIDITY
+    if e.supports_action:
+        flags |= ClimateFeature.SUPPORTS_ACTION
+    return flags
 
 
 def _light_caps(e: LightInfo) -> int:
