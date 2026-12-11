@@ -191,6 +191,19 @@ def test_cover_lock_and_climate():
         command_calls(hvac, {"hvac_mode": "cool"})
 
 
+def test_a_value_that_is_not_a_number_is_an_invalid_command():
+    # A ValueError escaping command_calls is dropped by the SDK with no
+    # cmd/result: the sender waits out its window for "didn't report back".
+    hvac = ClimateInfo(object_id="hvac", key=22, name="HVAC", supported_modes=[ClimateMode.HEAT])
+    b = build_board(INFO, [*entities(), hvac])
+    thermostat = b.devices[-1]
+    for bad in ("warm", None, float("nan")):
+        with pytest.raises(CommandError):
+            command_calls(thermostat, {"setpoint": bad})
+        with pytest.raises(CommandError):
+            command_calls(b.board, {"level": bad})
+
+
 def test_a_thermostat_on_current_firmware_reads_its_features_from_its_flags():
     # API 1.13+ says what a climate supports in feature_flags; the old
     # supports_* booleans are deprecated (aioesphomeapi's own

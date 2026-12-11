@@ -640,11 +640,11 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
     if d == "climate":
         kw = {"key": key}
         if "setpoint" in wanted:
-            kw["target_temperature"] = float(wanted["setpoint"])
+            kw["target_temperature"] = _clamp(wanted["setpoint"], -math.inf, math.inf)
         if "heat_setpoint" in wanted:
-            kw["target_temperature_low"] = float(wanted["heat_setpoint"])
+            kw["target_temperature_low"] = _clamp(wanted["heat_setpoint"], -math.inf, math.inf)
         if "cool_setpoint" in wanted:
-            kw["target_temperature_high"] = float(wanted["cool_setpoint"])
+            kw["target_temperature_high"] = _clamp(wanted["cool_setpoint"], -math.inf, math.inf)
         if "hvac_mode" in wanted:
             mode = _HVAC_MODE_BACK.get(wanted["hvac_mode"])
             if mode is None or mode not in e.supported_modes:
@@ -678,7 +678,7 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
             raise CommandError(f"{dev.name} can't be set: {name}")
         domain, e = dev.attr_entities[name]
         if domain == "number":
-            v = float(value)
+            v = _clamp(value, -math.inf, math.inf)
             if math.isfinite(e.min_value) and math.isfinite(e.max_value):
                 v = _clamp(v, e.min_value, e.max_value)
             calls.append(Call("number_command", {"key": e.key, "state": v}))
