@@ -430,7 +430,9 @@ class EspHomePlugin(PluginBase):
     # ── devices ───────────────────────────────────────────────────────────
 
     def declare(self, link: BoardLink) -> None:
-        """Register a board's devices, drop ones it no longer has, mark them available."""
+        """Register a board's devices, drop ones it no longer has, say whether
+        they are available (said again after a broker reconnect, so an
+        offline board's devices stay offline)."""
         board = link.board
         if board is None:
             return
@@ -447,7 +449,7 @@ class EspHomePlugin(PluginBase):
             device_id = self.device_id(dev.local)
             self.register_device_full(device_id, dev.name, device_type=dev.device_type)
             self.register_device_schema(device_id, dev.schema())
-            self.publish_availability(device_id, True)
+            self.publish_availability(device_id, link.status == "connected")
         for device_id in gone:
             logger.info("Board %s no longer has %s; removing it", board.node, device_id)
             self.unregister_device(device_id)

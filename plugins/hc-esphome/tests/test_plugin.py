@@ -146,3 +146,18 @@ def test_a_failure_while_connecting_lets_the_board_try_again(make_plugin):
     link = connect(p, rec, client)
     assert client.disconnects == 1
     assert link.status == "error" and link.error
+
+
+def test_a_broker_reconnect_does_not_mark_an_offline_board_online(make_plugin):
+    # Core restarts while a board is unplugged: the plugin says its devices
+    # again on the new connection, and they must still read offline.
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    link = connect(p, rec, FakeClient())
+    p._submit(link._on_disconnect(False)).result(timeout=5)
+    p.sent.clear()
+    p._started = True
+    p.on_connect()
+    said = dict(p.published("availability"))
+    assert set(said) == {"atom-a", "atom-a_light_led", "atom-a_switch_relay"}
+    assert set(said.values()) == {"offline"}
