@@ -341,6 +341,9 @@ class BoardLink:
         self.status = "error"
         self.error = explain(err, self.record.host, self.record.port)
         logger.warning("Board %s at %s: %s", self.record.node or self.record.id, self.record.host, self.error)
+        # Unreachable: say so, though homeCore may still hold "online" from a
+        # run that ended without a goodbye.
+        self.plugin.set_available(self, False)
         self.plugin.refresh_notices()
 
     def _on_state(self, state: Any) -> None:

@@ -205,6 +205,22 @@ def test_removing_a_board_that_just_dropped_off_removes_its_devices(make_plugin)
     assert p.store.all() == []
 
 
+def test_a_board_that_cannot_be_reached_reads_offline(make_plugin):
+    # The last run ended without saying goodbye (killed, or the host lost
+    # power), so homeCore still holds "online" for the board's devices; this
+    # run can't reach the board. Its failed attempt says they're offline.
+    first = make_plugin()
+    rec = first.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    connect(first, rec, FakeClient())
+    again = make_plugin()
+    link = BoardLink(again, again.store.get(rec.id))
+    again.links[rec.id] = link
+    again._submit(link._on_connect_error(TimeoutError())).result(timeout=5)
+    said = dict(again.published("availability"))
+    assert set(said) == {"atom-a", "atom-a_light_led", "atom-a_switch_relay"}
+    assert set(said.values()) == {"offline"}
+
+
 def test_an_entity_gone_while_the_plugin_was_down_is_removed(make_plugin):
     # Reflashed without its relay while the plugin wasn't running: the relay
     # leaves homeCore when the board next connects.
