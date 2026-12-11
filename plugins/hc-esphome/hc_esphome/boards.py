@@ -46,6 +46,8 @@ class BoardRecord:
 class StoreDoc:
     boards: list[BoardRecord] = field(default_factory=list)
     discovery: bool = False
+    #: The ESPHome Device Builder to read boards and keys from; empty for none.
+    builder_url: str = ""
 
 
 def check_key(key: str) -> str:
@@ -99,11 +101,19 @@ class BoardStore:
                 boards.append(BoardRecord(**{k: b[k] for k in b if k in BoardRecord.__annotations__}))
             except TypeError:
                 continue
-        return StoreDoc(boards=boards, discovery=bool(raw.get("discovery", False)))
+        return StoreDoc(
+            boards=boards,
+            discovery=bool(raw.get("discovery", False)),
+            builder_url=str(raw.get("builder_url") or ""),
+        )
 
     def _save(self) -> None:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        data = {"boards": [asdict(b) for b in self._doc.boards], "discovery": self._doc.discovery}
+        data = {
+            "boards": [asdict(b) for b in self._doc.boards],
+            "discovery": self._doc.discovery,
+            "builder_url": self._doc.builder_url,
+        }
         fd, tmp = tempfile.mkstemp(prefix=".boards.", dir=os.path.dirname(self.path) or ".")
         try:
             os.fchmod(fd, 0o600)
@@ -138,6 +148,16 @@ class BoardStore:
     def set_discovery(self, on: bool) -> None:
         with self._lock:
             self._doc.discovery = bool(on)
+            self._save()
+
+    @property
+    def builder_url(self) -> str:
+        with self._lock:
+            return self._doc.builder_url
+
+    def set_builder_url(self, url: str) -> None:
+        with self._lock:
+            self._doc.builder_url = url
             self._save()
 
     def add(self, host: str, port: int, key: str, name: str = "", node: str = "") -> BoardRecord:

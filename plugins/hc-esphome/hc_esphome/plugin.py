@@ -50,7 +50,7 @@ from homecore_plugin_sdk import (
     ui,
 )
 
-from . import __version__
+from . import __version__, builder
 from .boards import (
     BoardError,
     BoardRecord,
@@ -156,6 +156,41 @@ def capabilities() -> Capabilities:
                 stream=True,
                 requires_role=RequiresRole.ADMIN,
                 timeout_ms=30_000,
+            ),
+            Action(
+                id="set_builder",
+                label="Use a Device Builder",
+                description=(
+                    "Where ESPHome's Device Builder is, to add its boards without copying keys. "
+                    "Empty to stop using one."
+                ),
+                params={"type": "object", "properties": {"url": {"type": "string"}}},
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=15_000,
+            ),
+            Action(
+                id="builder_boards",
+                label="Device Builder boards",
+                description="The boards in the Device Builder, and which are added here.",
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=15_000,
+            ),
+            Action(
+                id="add_from_builder",
+                label="Add a board from the Device Builder",
+                description="Add one of the Device Builder's boards, with the key from its YAML.",
+                params={
+                    "type": "object",
+                    "properties": {
+                        "configuration": {"type": "string", "minLength": 1},
+                        "host": {"type": "string"},
+                        "name": {"type": "string", "maxLength": 64},
+                    },
+                    "required": ["configuration"],
+                },
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=60_000,
             ),
         ]
     )
@@ -457,7 +492,8 @@ class EspHomePlugin(PluginBase):
         try:
             if action == "boards":
                 return {"boards": [link.public() for link in self.links.values()],
-                        "discovery": self.store.discovery, "docs": DOCS}  # fmt: skip
+                        "discovery": self.store.discovery, "docs": DOCS,
+                        "builder_url": self.store.builder_url}  # fmt: skip
             if action == "add_board":
                 self._add_board(params, ctx)
                 return None
@@ -471,6 +507,13 @@ class EspHomePlugin(PluginBase):
                 return {"discovery": self.store.discovery}
             if action == "discover":
                 self._discover(ctx)
+                return None
+            if action == "set_builder":
+                return self._set_builder(str(params.get("url") or ""))
+            if action == "builder_boards":
+                return self._builder_boards()
+            if action == "add_from_builder":
+                self._add_from_builder(params, ctx)
                 return None
         except BoardError as err:
             if ctx is not None:
@@ -516,6 +559,53 @@ class EspHomePlugin(PluginBase):
         logger.info("Added board %s at %s:%d", node, host, port)
         self.refresh_notices()
         ctx.complete({"board": rec.public(), "board_name": info.friendly_name or info.name})
+
+    def _set_builder(self, url: str) -> dict:
+        assert self.store is not None
+        if url.strip():
+            url = builder.check_url(url)
+            builder.list_boards(url)  # it answers, as a Device Builder
+        self.store.set_builder_url(url.strip() and url)
+        return {"builder_url": self.store.builder_url}
+
+    def _builder_boards(self) -> dict:
+        assert self.store is not None
+        url = self.store.builder_url
+        if not url:
+            return {"boards": [], "builder_url": ""}
+        known = {r.node for r in self.store.all() if r.node}
+        out = []
+        for b in builder.list_boards(url):
+            item = b.public()
+            item["added"] = b.node in known
+            out.append(item)
+        return {"boards": out, "builder_url": url}
+
+    def _add_from_builder(self, params: dict, ctx: StreamContext) -> None:
+        """Add a Device Builder board: its key and port from its YAML, its
+        address as given, else the one the Device Builder last saw it at."""
+        assert self.store is not None
+        url = self.store.builder_url
+        if not url:
+            raise BoardError("no Device Builder is set up here")
+        conf = str(params.get("configuration") or "")
+        ctx.progress(percent=5, message="Reading the board's key from the Device Builder")
+        found = {b.configuration: b for b in builder.list_boards(url)}.get(conf)
+        if found is None:
+            raise BoardError("the Device Builder has no such board")
+        got = builder.fetch_key(url, conf)
+        host = str(params.get("host") or "").strip() or found.ip or got.address or found.address
+        if not host:
+            raise BoardError("give the board's address")
+        if host.endswith(".local") and not self.store.discovery:
+            raise BoardError(
+                f"the Device Builder knows {found.name} only as {host}, which needs mDNS; "
+                "give its IP address (a fixed one, from your router, is best)"
+            )
+        self._add_board(
+            {"host": host, "port": got.port, "key": got.key, "name": params.get("name") or ""},
+            ctx,
+        )
 
     def _update_board(self, params: dict, ctx: StreamContext) -> None:
         assert self.store is not None

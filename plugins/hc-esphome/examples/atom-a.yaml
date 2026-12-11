@@ -18,8 +18,8 @@ api:
     key: !secret api_key_atom_a
 
 ota:
+  # Updates over Wi-Fi are encrypted with the API key.
   - platform: esphome
-    password: !secret ota_password
 
 wifi:
   ssid: !secret wifi_ssid
@@ -31,11 +31,11 @@ light:
     id: led
     pin: GPIO35
     num_leds: 1
-    rgb_order: GRB
+    channel_colors: GRB
     chipset: ws2812
     effects:
       - pulse:
-      - rainbow:
+      - addressable_rainbow:
 
 event:
   - platform: template

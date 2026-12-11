@@ -44,6 +44,9 @@ class EspHomePage extends HTMLElement {
 	#said = '';
 	#bad = false;
 	#found = null;
+	#builderUrl = '';
+	#builderBoards = null;
+	#builderErr = '';
 	#timer;
 	#unsub;
 
@@ -90,8 +93,30 @@ class EspHomePage extends HTMLElement {
 			this.#error = '';
 			this.#boards = r.data.boards ?? [];
 			this.#discovery = !!r.data.discovery;
+			const url = r.data.builder_url || '';
+			if (url !== this.#builderUrl) this.#builderBoards = null;
+			this.#builderUrl = url;
 		}
+		if (this.#admin && this.#builderUrl && this.#builderBoards === null) await this.#loadBuilder();
 		this.#draw();
+	}
+
+	async #loadBuilder() {
+		const r = await this.#host.action('builder_boards');
+		const bad = !r.ok || r.data?.status === 'error';
+		this.#builderErr = bad ? (r.ok ? r.data.error : r.error) || 'The Device Builder did not answer.' : '';
+		this.#builderBoards = bad ? [] : (r.data.boards ?? []);
+	}
+
+	async #setBuilder(url) {
+		this.#busy = url ? 'Checking the Device Builder…' : '';
+		this.#draw();
+		const r = await this.#host.action('set_builder', { url });
+		this.#busy = '';
+		if (!r.ok || r.data?.status === 'error') return this.#say(r.ok ? r.data.error : r.error);
+		this.#said = '';
+		this.#builderBoards = null;
+		await this.#load();
 	}
 
 	/** A streaming action, followed to its end; resolves with the end event. */
@@ -131,6 +156,20 @@ class EspHomePage extends HTMLElement {
 				this.#form = { id, name: board?.name ?? '', host: board?.host ?? '', port: board?.port ?? 6053, key: '' };
 				this.#said = '';
 				break;
+			case 'builder-add': {
+				const x = this.#builderBoards?.[Number(b.dataset.i)];
+				const addr = x?.ip || (x?.address && !x.address.endsWith('.local') ? x.address : '');
+				this.#form = { from: x?.configuration, fromName: x?.name, name: '', host: addr };
+				this.#said = '';
+				break;
+			}
+			case 'builder-use':
+				return this.#setBuilder(this.shadowRoot.querySelector('[name=builder]')?.value.trim() ?? '');
+			case 'builder-stop':
+				return this.#setBuilder('');
+			case 'builder-refresh':
+				this.#builderBoards = null;
+				return this.#load();
 			case 'cancel':
 				this.#form = null;
 				this.#said = '';
@@ -154,16 +193,23 @@ class EspHomePage extends HTMLElement {
 	async #save() {
 		const v = this.#read();
 		const editing = this.#form?.id;
+		const from = this.#form?.from;
 		this.#form = { ...this.#form, ...v };
 		if (!v.host) return this.#say('Give the board\'s address.');
-		if (!editing && !v.key) return this.#say('Give the board\'s encryption key, from api: encryption: key: in its YAML.');
+		if (!editing && !from && !v.key) return this.#say('Give the board\'s encryption key, from api: encryption: key: in its YAML.');
 		this.#busy = editing ? 'Saving…' : 'Connecting…';
 		this.#said = '';
 		this.#draw();
-		const params = { host: v.host, port: v.port, name: v.name };
+		let action = editing ? 'update_board' : 'add_board';
+		let params = { host: v.host, port: v.port, name: v.name };
 		if (v.key) params.key = v.key;
 		if (editing) params.id = editing;
-		const end = await this.#stream(editing ? 'update_board' : 'add_board', params, (m) => {
+		if (from) {
+			action = 'add_from_builder';
+			params = { configuration: from, host: v.host, name: v.name };
+			this.#builderBoards = null;
+		}
+		const end = await this.#stream(action, params, (m) => {
 			this.#busy = m || this.#busy;
 			this.#draw();
 		});
@@ -243,14 +289,15 @@ class EspHomePage extends HTMLElement {
 	${this.#busy ? `<p class="said hc-quiet">${esc(this.#busy)}</p>` : ''}
 	${this.#said ? `<p class="said${this.#bad ? ' err' : ''}">${esc(this.#said)}</p>` : ''}
 	${f ? `<form class="hc-card" autocomplete="off">
-		<b>${editing ? 'Change the board' : 'Add a board'}</b>
+		<b>${editing ? 'Change the board' : f.from ? `Add ${esc(f.fromName)} from the Device Builder` : 'Add a board'}</b>
 		<label>Name <span class="hc-quiet">(optional; the board's own name otherwise)</span><input name="name" maxlength="64" value="${esc(f.name)}"></label>
-		<div class="two">
+		${f.from ? `<label>Address <span class="hc-quiet">(its IP address; a fixed one from your router is best)</span><input name="host" placeholder="192.168.1.40" value="${esc(f.host)}" required></label>
+		<span class="hc-quiet">The key and port come from its YAML in the Device Builder.</span>` : `<div class="two">
 			<label>Address<input name="host" placeholder="192.168.1.40" value="${esc(f.host)}" required></label>
 			<label>Port<input name="port" inputmode="numeric" value="${esc(f.port)}"></label>
 		</div>
 		<label>Encryption key <span class="hc-quiet">${editing ? '(leave empty to keep it)' : '(api: encryption: key: in its YAML)'}</span>
-			<input name="key" type="password" autocomplete="new-password" spellcheck="false" value="${esc(f.key)}"></label>
+			<input name="key" type="password" autocomplete="new-password" spellcheck="false" value="${esc(f.key)}"></label>`}
 		<div class="row">
 			<button class="hc-pill go" type="submit" ${this.#busy ? 'disabled' : ''}>${editing ? 'Save' : 'Connect and add'}</button>
 			<button class="hc-pill" type="button" data-do="cancel">Cancel</button>
@@ -280,6 +327,18 @@ class EspHomePage extends HTMLElement {
 			</div>`;
 		}).join('')}
 	</div>
+	${admin ? (this.#builderUrl ? `<div class="hc-card found">
+		<div class="line"><span><b>From the Device Builder</b> <span class="hc-quiet">${esc(this.#builderUrl)}</span></span>
+			<span class="row"><button class="hc-pill" data-do="builder-refresh">Refresh</button><button class="hc-pill" data-do="builder-stop">Stop using it</button></span></div>
+		${this.#builderErr ? `<p class="err">${esc(this.#builderErr)}</p>` : ''}
+		${(this.#builderBoards ?? []).map((x, i) => `<div class="line">
+			<span><b>${esc(x.name)}</b> <span class="hc-quiet">${esc(x.configuration)}${x.ip ? ` · ${esc(x.ip)}` : ''}${x.encrypted ? '' : ' · no encryption key set'}</span></span>
+			${x.added ? '<span class="hc-tag good">Added</span>' : `<button class="hc-pill" data-do="builder-add" data-i="${i}" ${x.encrypted ? '' : 'disabled'}>Add</button>`}
+		</div>`).join('')}
+		${this.#builderBoards && !this.#builderBoards.length && !this.#builderErr ? '<p class="hc-quiet">No boards in the Device Builder yet.</p>' : ''}
+	</div>` : `<div class="row hc-quiet"><input name="builder" placeholder="http://192.168.1.5:6052" aria-label="Device Builder address" style="height:36px;padding:0 10px;border-radius:10px;border:1px solid var(--line,#ccc);background:var(--surface,#fff);color:var(--ink,#111);min-width:240px">
+		<button class="hc-pill" data-do="builder-use">Use ESPHome's Device Builder</button>
+		<span>Add its boards without copying keys.</span></div>`) : ''}
 	${admin ? `<label class="row hc-quiet"><button class="hc-pill" data-do="discovery">${this.#discovery ? 'Stop finding boards on the network' : 'Find boards on the network (mDNS)'}</button>
 		<span>${this.#discovery ? 'On. Needs the plugin runtime on the host\'s network.' : 'Off. Boards are added by address.'}</span></label>` : ''}
 </div>`;

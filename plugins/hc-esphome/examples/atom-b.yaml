@@ -23,8 +23,8 @@ api:
         - logger.log: "Hello from homeCore"
 
 ota:
+  # Updates over Wi-Fi are encrypted with the API key.
   - platform: esphome
-    password: !secret ota_password
 
 wifi:
   ssid: !secret wifi_ssid
