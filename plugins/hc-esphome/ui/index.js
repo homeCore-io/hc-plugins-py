@@ -107,18 +107,18 @@ class EspHomePage extends HTMLElement {
 	}
 
 	async #loadBuilder() {
-		const r = await this.#host.action('builder_boards');
-		const bad = !r.ok || r.data?.status === 'error';
-		this.#builderErr = bad ? (r.ok ? r.data.error : r.error) || 'The Device Builder did not answer.' : '';
-		this.#builderBoards = bad ? [] : (r.data.boards ?? []);
+		const end = await this.#stream('builder_boards', {});
+		const bad = end.stage !== 'complete';
+		this.#builderErr = bad ? end.message || 'The Device Builder did not answer.' : '';
+		this.#builderBoards = bad ? [] : (end.data?.boards ?? []);
 	}
 
 	async #setBuilder(url) {
 		this.#busy = url ? 'Checking the Device Builder…' : '';
 		this.#draw();
-		const r = await this.#host.action('set_builder', { url });
+		const end = await this.#stream('set_builder', { url });
 		this.#busy = '';
-		if (!r.ok || r.data?.status === 'error') return this.#say(r.ok ? r.data.error : r.error);
+		if (end.stage !== 'complete') return this.#say(end.message || 'The Device Builder could not be set.');
 		this.#said = '';
 		this.#builderBoards = null;
 		await this.#load();
@@ -128,8 +128,14 @@ class EspHomePage extends HTMLElement {
 	async #stream(action, params, onProgress) {
 		const h = this.#host;
 		if (!h.stream) {
+			// An app too old to follow a stream gets only "accepted"; say so
+			// rather than take that for the answer.
 			const r = await h.action(action, params);
-			return r.ok ? { stage: 'complete', data: r.data } : { stage: 'error', message: r.error };
+			if (!r.ok) return { stage: 'error', message: r.error };
+			if (r.data?.status === 'error') return { stage: 'error', message: r.data.error };
+			if (r.data?.status === 'accepted')
+				return { stage: 'error', message: 'This needs a newer homeCore app. Update the app and try again.' };
+			return { stage: 'complete', data: r.data };
 		}
 		const items = [];
 		const run = h.stream(action, params, (e) => {
@@ -247,9 +253,9 @@ class EspHomePage extends HTMLElement {
 			danger: true
 		});
 		if (!ok) return;
-		const r = await this.#host.action('remove_board', { id: board.id });
-		this.#bad = !r.ok || r.data?.status === 'error';
-		this.#said = !r.ok || r.data?.status === 'error' ? (r.ok ? r.data.error : r.error) : `Removed ${who}.`;
+		const end = await this.#stream('remove_board', { id: board.id });
+		this.#bad = end.stage !== 'complete';
+		this.#said = this.#bad ? end.message || `Couldn't remove ${who}.` : `Removed ${who}.`;
 		await this.#load();
 	}
 

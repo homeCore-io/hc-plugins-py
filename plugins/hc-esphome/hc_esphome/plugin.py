@@ -26,6 +26,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from concurrent.futures import Future
 from typing import Any
 
@@ -77,6 +78,10 @@ CLIENT_INFO = "homeCore"
 PROBE_SECS = 12.0
 #: How long the mDNS look for boards lasts.
 DISCOVER_SECS = 5.0
+#: How long a board may be unreachable before it gets a notice: long enough
+#: for the plugin starting up, a reboot or a firmware update (OTA) to finish
+#: without crying wolf. The page shows the board's state at once regardless.
+NOTICE_GRACE_SECS = 90.0
 SERVICE = "_esphomelib._tcp.local."
 DOCS = "https://homecore.io/docs/plugins/esphome"
 
@@ -136,7 +141,11 @@ def capabilities() -> Capabilities:
                 label="Remove a board",
                 description="Disconnect a board and remove its devices from homeCore.",
                 params={"type": "object", "properties": {"id": _BOARD_ID}, "required": ["id"]},
+                # Streamed: it waits on the board, which must not hold up the
+                # plugin's message handling (device commands) meanwhile.
+                stream=True,
                 requires_role=RequiresRole.ADMIN,
+                timeout_ms=30_000,
             ),
             Action(
                 id="set_discovery",
@@ -165,6 +174,7 @@ def capabilities() -> Capabilities:
                     "Empty to stop using one."
                 ),
                 params={"type": "object", "properties": {"url": {"type": "string"}}},
+                stream=True,
                 requires_role=RequiresRole.ADMIN,
                 timeout_ms=15_000,
             ),
@@ -172,6 +182,7 @@ def capabilities() -> Capabilities:
                 id="builder_boards",
                 label="Device Builder boards",
                 description="The boards in the Device Builder, and which are added here.",
+                stream=True,
                 requires_role=RequiresRole.ADMIN,
                 timeout_ms=15_000,
             ),
@@ -190,7 +201,8 @@ def capabilities() -> Capabilities:
                 },
                 stream=True,
                 requires_role=RequiresRole.ADMIN,
-                timeout_ms=60_000,
+                # Worst case: list 8 s + read config 30 s + try 15 s + start 10 s.
+                timeout_ms=90_000,
             ),
         ]
     )
@@ -261,6 +273,9 @@ class BoardLink:
         self.entities: list = []
         self.status = "connecting"
         self.error = ""
+        #: When it was last seen to go away (or started trying), for the
+        #: notice's grace period; None while connected.
+        self.down_since: float | None = time.monotonic()
         self.device_ids: set[str] = set(record.devices)
 
     def public(self) -> dict:
@@ -322,6 +337,7 @@ class BoardLink:
             self.record = self.plugin.store.update(self.record.id, node=board.node)
         self.info, self.board, self.entities = info, board, entities
         self.status, self.error = "connected", ""
+        self.down_since = None
         logger.info("Board %s connected at %s (ESPHome %s, %d entities)",
                     board.node, self.record.host, info.esphome_version, len(entities))  # fmt: skip
         if board.skipped:
@@ -330,8 +346,16 @@ class BoardLink:
         self.client.subscribe_states(self._on_state)
         self.plugin.refresh_notices()
 
+    def _went_away(self) -> None:
+        if self.down_since is None:
+            self.down_since = time.monotonic()
+            # Look again when the grace period is up, so the notice comes
+            # then even if nothing else happens meanwhile.
+            asyncio.get_running_loop().call_later(NOTICE_GRACE_SECS + 1, self.plugin.refresh_notices)
+
     async def _on_disconnect(self, expected: bool) -> None:
         self.status = "offline"
+        self._went_away()
         if not expected:
             logger.warning("Board %s at %s dropped off", self.record.node or self.record.id, self.record.host)
         self.plugin.set_available(self, False)
@@ -339,6 +363,7 @@ class BoardLink:
 
     async def _on_connect_error(self, err: Exception) -> None:
         self.status = "error"
+        self._went_away()
         self.error = explain(err, self.record.host, self.record.port)
         logger.warning("Board %s at %s: %s", self.record.node or self.record.id, self.record.host, self.error)
         # Unreachable: say so, though homeCore may still hold "online" from a
@@ -408,8 +433,16 @@ class EspHomePlugin(PluginBase):
         self._loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop.run_forever, name="esphome", daemon=True).start()
         for rec in self.store.all():
-            self._submit(self._start_link(rec))
+            self._submit(self._start_link(rec)).add_done_callback(self._started_link)
         self.refresh_notices()
+        # The first notices wait out the grace period; look again after it.
+        self._loop.call_soon_threadsafe(self._loop.call_later, NOTICE_GRACE_SECS + 1, self.refresh_notices)
+
+    def _started_link(self, fut: Future) -> None:
+        err = fut.exception()
+        if err is not None:
+            logger.error("Starting a board's connection failed: %s", str(err) or type(err).__name__,
+                         exc_info=err)  # fmt: skip
         self.publish_plugin_status("active")
 
     def on_stop(self) -> None:
@@ -419,7 +452,7 @@ class EspHomePlugin(PluginBase):
         try:
             fut.result(timeout=5)
         except Exception as err:  # noqa: BLE001  # stopping anyway
-            logger.debug("Stopping the boards: %s", err)
+            logger.warning("Stopping the boards: %s", str(err) or type(err).__name__)
 
     def _submit(self, coro: Any) -> Future:
         assert self._loop is not None
@@ -506,11 +539,15 @@ class EspHomePlugin(PluginBase):
             notices.append(PluginNotice.info(
                 "no_boards", "No ESPHome boards have been added yet.",
                 remedy="Add one on this page with its address and API encryption key."))  # fmt: skip
+        now = time.monotonic()
         for link in list(self.links.values()):
-            if link.status == "error" and link.error:
+            down = link.down_since
+            if down is None or now - down < NOTICE_GRACE_SECS:
+                continue
+            if link.status in ("error", "offline", "connecting"):
                 who = link.record.name or link.record.node or link.record.host
                 notices.append(PluginNotice.warning(
-                    f"board_{link.record.id}", f"{who}: {link.error}",
+                    f"board_{link.record.id}", f"{who}: {link.error or 'not reachable'}",
                     remedy="Fix it on this page, under the board."))  # fmt: skip
         self.notices.set(notices)
 
@@ -521,7 +558,7 @@ class EspHomePlugin(PluginBase):
             return {"status": "error", "error": "the plugin is still starting"}
         try:
             if action == "boards":
-                return {"boards": [link.public() for link in self.links.values()],
+                return {"boards": [link.public() for link in list(self.links.values())],
                         "discovery": self.store.discovery, "docs": DOCS,
                         "builder_url": self.store.builder_url}  # fmt: skip
             if action == "add_board":
@@ -531,7 +568,7 @@ class EspHomePlugin(PluginBase):
                 self._update_board(params, ctx)
                 return None
             if action == "remove_board":
-                return self._remove_board(str(params.get("id", "")))
+                return self._answer(ctx, self._remove_board(str(params.get("id", ""))))
             if action == "set_discovery":
                 self.store.set_discovery(bool(params.get("enabled")))
                 return {"discovery": self.store.discovery}
@@ -539,9 +576,9 @@ class EspHomePlugin(PluginBase):
                 self._discover(ctx)
                 return None
             if action == "set_builder":
-                return self._set_builder(str(params.get("url") or ""))
+                return self._answer(ctx, self._set_builder(str(params.get("url") or "")))
             if action == "builder_boards":
-                return self._builder_boards()
+                return self._answer(ctx, self._builder_boards())
             if action == "add_from_builder":
                 self._add_from_builder(params, ctx)
                 return None
@@ -550,6 +587,14 @@ class EspHomePlugin(PluginBase):
                 ctx.error(str(err))
                 return None
             return {"status": "error", "error": str(err)}
+        return None
+
+    @staticmethod
+    def _answer(ctx: StreamContext | None, result: dict) -> dict | None:
+        """A streamed action's answer goes on its stream."""
+        if ctx is None:
+            return result
+        ctx.complete(result)
         return None
 
     async def _probe(self, host: str, port: int, key: str, node: str = "") -> DeviceInfo:

@@ -347,3 +347,23 @@ def test_entities_sharing_a_key_keep_their_own_states_and_commands(make_plugin):
         ("switch_command", {"key": 10, "device_id": 11, "state": True}),
         ("switch_command", {"key": 7, "state": False}),
     ]
+
+
+def test_an_unreachable_board_gets_a_notice_only_after_the_grace_period(make_plugin):
+    # A reboot or a firmware update drops a board for a minute; that alone
+    # must not raise a notice. Still unreachable after the grace period, it does.
+    from hc_esphome.plugin import NOTICE_GRACE_SECS
+
+    p = make_plugin()
+    shown = []
+    p.notices = type("N", (), {"set": lambda self, n: shown.append([x.code for x in n])})()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    link = connect(p, rec, FakeClient())
+    p._submit(link._on_disconnect(False)).result(timeout=5)
+    p._submit(link._on_connect_error(TimeoutError())).result(timeout=5)
+    assert f"board_{rec.id}" not in shown[-1]
+    link.down_since -= NOTICE_GRACE_SECS + 1
+    p.refresh_notices()
+    assert f"board_{rec.id}" in shown[-1]
+    p._submit(link._on_connect()).result(timeout=5)
+    assert f"board_{rec.id}" not in shown[-1]
