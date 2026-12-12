@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC
@@ -57,6 +58,7 @@ from aioesphomeapi import (
     SensorState,
     SwitchInfo,
     SwitchState,
+    TemperatureUnit,
     TextInfo,
     TextSensorInfo,
     TextSensorState,
@@ -448,8 +450,8 @@ def _controllable(node: str, title: str, domain: str, e: EntityInfo, oid: str) -
         flags = _climate_flags(e)
         if flags & ClimateFeature.SUPPORTS_CURRENT_TEMPERATURE:
             a["temperature"] = _attr("float", unit="°C")
-        lo, hi = e.visual_min_temperature, e.visual_max_temperature
-        step = e.visual_target_temperature_step or None
+        lo, hi = _to_c(e, e.visual_min_temperature), _to_c(e, e.visual_max_temperature)
+        step = _step_c(e, e.visual_target_temperature_step) or None
         if not flags & ClimateFeature.REQUIRES_TWO_POINT_TARGET_TEMPERATURE:
             a["setpoint"] = _attr("float", writable=True, unit="°C", min=lo, max=hi, step=step)
         if flags & (ClimateFeature.SUPPORTS_TWO_POINT_TARGET_TEMPERATURE
@@ -468,6 +470,32 @@ def _controllable(node: str, title: str, domain: str, e: EntityInfo, oid: str) -
             a["fan_mode"] = _attr("enum", writable=True, options=fans)
         dev.primary = [n for n in ("temperature", "setpoint", "hvac_mode") if n in a]
     return dev
+
+
+def _to_c(e: Any, v: float | None) -> float | None:
+    """A climate temperature in °C, from the unit the board says it uses."""
+    unit = getattr(e, "temperature_unit", None)
+    if v is None or unit is None or unit == TemperatureUnit.CELSIUS:
+        return v
+    if unit == TemperatureUnit.FAHRENHEIT:
+        return (v - 32) * 5 / 9
+    if unit == TemperatureUnit.KELVIN:
+        return v - 273.15
+    return v
+
+
+def _from_c(e: Any, v: float) -> float:
+    unit = getattr(e, "temperature_unit", None)
+    if unit == TemperatureUnit.FAHRENHEIT:
+        return v * 9 / 5 + 32
+    if unit == TemperatureUnit.KELVIN:
+        return v + 273.15
+    return v
+
+
+def _step_c(e: Any, step: float) -> float:
+    unit = getattr(e, "temperature_unit", None)
+    return step * 5 / 9 if unit == TemperatureUnit.FAHRENHEIT else step
 
 
 def _climate_flags(e: ClimateInfo) -> int:
@@ -578,12 +606,12 @@ def _controllable_values(dev: Device, domain: str, info: Any, s: Any) -> dict:
         out["locked"] = st == LockState.LOCKED
     elif domain == "climate":
         if "temperature" in a:
-            out["temperature"] = _num(s.current_temperature, 1)
+            out["temperature"] = _num(_to_c(info, s.current_temperature), 1)
         if "setpoint" in a:
-            out["setpoint"] = _num(s.target_temperature, 1)
+            out["setpoint"] = _num(_to_c(info, s.target_temperature), 1)
         if "heat_setpoint" in a:
-            out["heat_setpoint"] = _num(s.target_temperature_low, 1)
-            out["cool_setpoint"] = _num(s.target_temperature_high, 1)
+            out["heat_setpoint"] = _num(_to_c(info, s.target_temperature_low), 1)
+            out["cool_setpoint"] = _num(_to_c(info, s.target_temperature_high), 1)
         if "hvac_mode" in a and s.mode is not None:
             out["hvac_mode"] = _HVAC_MODE.get(s.mode)
         if "hvac_action" in a and s.action is not None:
@@ -613,9 +641,13 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
     if action is not None:
         if d in ("cover", "valve") and action in ("open", "close", "stop"):
             if action == "stop":
+                if not e.supports_stop:
+                    raise CommandError(f"{dev.name} can't stop part-way")
                 return [Call(f"{d}_command", {**ref, "stop": True})]
             return [Call(f"{d}_command", {**ref, "position": 1.0 if action == "open" else 0.0})]
         if d == "lock" and action in ("lock", "unlock", "open"):
+            if action == "open" and not e.supports_open:
+                raise CommandError(f"{dev.name} can't open the door, only lock and unlock")
             cmd = {"lock": LockCommand.LOCK, "unlock": LockCommand.UNLOCK, "open": LockCommand.OPEN}[action]
             return [Call("lock_command", {**ref, "command": cmd})]
         if action == "toggle" and d in ("light", "switch", "fan"):
@@ -658,6 +690,8 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
             kw["color_temperature"] = 1e6 / k
             kw.setdefault("state", True)
         if "effect" in wanted:
+            if str(wanted["effect"]) not in e.effects:
+                raise CommandError(f"{dev.name} has no effect {wanted['effect']!r}")
             kw["effect"] = str(wanted["effect"])
             kw.setdefault("state", True)
         if "transition_ms" in wanted:
@@ -680,6 +714,8 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
         if "oscillating" in wanted:
             kw["oscillating"] = bool(wanted["oscillating"])
         if "preset" in wanted:
+            if str(wanted["preset"]) not in e.supported_preset_modes:
+                raise CommandError(f"{dev.name} has no preset {wanted['preset']!r}")
             kw["preset_mode"] = str(wanted["preset"])
         return [Call("fan_command", kw)]
     if d in ("cover", "valve"):
@@ -697,12 +733,13 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
         return [Call("lock_command", {**ref, "command": cmd})]
     if d == "climate":
         kw = {**ref}
-        if "setpoint" in wanted:
-            kw["target_temperature"] = _clamp(wanted["setpoint"], -math.inf, math.inf)
-        if "heat_setpoint" in wanted:
-            kw["target_temperature_low"] = _clamp(wanted["heat_setpoint"], -math.inf, math.inf)
-        if "cool_setpoint" in wanted:
-            kw["target_temperature_high"] = _clamp(wanted["cool_setpoint"], -math.inf, math.inf)
+        lo, hi = _to_c(e, e.visual_min_temperature), _to_c(e, e.visual_max_temperature)
+        if not (lo is not None and hi is not None and lo < hi):
+            lo, hi = -math.inf, math.inf
+        for name, field in (("setpoint", "target_temperature"), ("heat_setpoint", "target_temperature_low"),
+                            ("cool_setpoint", "target_temperature_high")):  # fmt: skip
+            if name in wanted:
+                kw[field] = _from_c(e, _clamp(wanted[name], lo, hi))
         if "hvac_mode" in wanted:
             mode = _HVAC_MODE_BACK.get(wanted["hvac_mode"])
             if mode is None or mode not in e.supported_modes:
@@ -737,7 +774,7 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
         domain, e = dev.attr_entities[name]
         if domain == "number":
             v = _clamp(value, -math.inf, math.inf)
-            if math.isfinite(e.min_value) and math.isfinite(e.max_value):
+            if math.isfinite(e.min_value) and math.isfinite(e.max_value) and e.min_value < e.max_value:
                 v = _clamp(v, e.min_value, e.max_value)
             calls.append(Call("number_command", {**_ref(e), "state": v}))
         elif domain == "select":
@@ -745,7 +782,12 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
                 raise CommandError(f"{name} can't be {value!r}")
             calls.append(Call("select_command", {**_ref(e), "state": str(value)}))
         elif domain == "text":
-            calls.append(Call("text_command", {**_ref(e), "state": str(value)}))
+            text = str(value)
+            if not e.min_length <= len(text) <= e.max_length:
+                raise CommandError(f"{name} must be {e.min_length}–{e.max_length} characters")
+            if e.pattern and not re.fullmatch(e.pattern, text):
+                raise CommandError(f"{name} doesn't match the board's pattern {e.pattern}")
+            calls.append(Call("text_command", {**_ref(e), "state": text}))
     if not calls:
         raise CommandError("nothing to do")
     return calls
@@ -764,4 +806,6 @@ def _clamp(v: Any, lo: float, hi: float) -> float:
         raise CommandError(f"{v!r} is not a number") from err
     if not math.isfinite(f):
         raise CommandError(f"{v!r} is not a number")
-    return max(lo, min(hi, f))
+    if f < lo or f > hi:
+        raise CommandError(f"{v!r} is outside {lo:g}–{hi:g}")
+    return f

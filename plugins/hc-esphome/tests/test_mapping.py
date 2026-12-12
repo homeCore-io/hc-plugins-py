@@ -163,8 +163,11 @@ def test_board_commands():
     b = build_board(INFO, entities())
     [c] = command_calls(b.board, {"action": "press_restart"})
     assert (c.method, c.kwargs) == ("button_command", {"key": 6})
-    [c] = command_calls(b.board, {"level": 99})
+    [c] = command_calls(b.board, {"level": 10})
     assert (c.method, c.kwargs) == ("number_command", {"key": 8, "state": 10})
+    # Out of range is refused, not quietly turned into the nearest end.
+    with pytest.raises(CommandError, match="outside"):
+        command_calls(b.board, {"level": 99})
     with pytest.raises(CommandError):
         command_calls(b.board, {"mode": "z"})
     with pytest.raises(CommandError):
@@ -251,3 +254,34 @@ def test_entities_it_does_not_map_yet_are_listed():
     b = build_board(INFO, [MediaPlayerInfo(object_id="spk", key=30, name="Speaker")])
     assert b.skipped == ["mediaplayer Speaker"]
     assert b.devices == []
+
+
+def test_commands_the_entity_cant_take_are_refused():
+    b = build_board(INFO, entities())
+    light = b.devices[0]
+    with pytest.raises(CommandError, match="no effect"):
+        command_calls(light, {"effect": "Strobe"})
+    [c] = command_calls(light, {"effect": "Rainbow"})
+    assert c.kwargs["effect"] == "Rainbow"
+    with pytest.raises(CommandError, match="outside"):
+        command_calls(light, {"brightness_pct": 150})
+
+
+def test_climate_in_fahrenheit_reads_and_writes_celsius():
+    from aioesphomeapi import ClimateInfo, ClimateMode, ClimateState, TemperatureUnit
+
+    from hc_esphome.mapping import _controllable, _controllable_values
+
+    info = ClimateInfo(key=20, object_id="hvac", name="HVAC", temperature_unit=TemperatureUnit.FAHRENHEIT,
+                       visual_min_temperature=50.0, visual_max_temperature=86.0,
+                       supported_modes=[ClimateMode.HEAT], supports_current_temperature=True)  # fmt: skip
+    dev = _controllable("hall", "Hall", "climate", info, "hvac")
+    assert dev.attributes["setpoint"]["min"] == pytest.approx(10.0)
+    assert dev.attributes["setpoint"]["max"] == pytest.approx(30.0)
+    st = ClimateState(key=20, current_temperature=68.0, target_temperature=71.6)
+    out = _controllable_values(dev, "climate", info, st)
+    assert out["temperature"] == 20.0 and out["setpoint"] == 22.0
+    [c] = command_calls(dev, {"setpoint": 21})
+    assert c.kwargs["target_temperature"] == pytest.approx(69.8)
+    with pytest.raises(CommandError, match="outside"):
+        command_calls(dev, {"setpoint": 35})
