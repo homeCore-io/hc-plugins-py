@@ -545,8 +545,12 @@ def _controllable_values(dev: Device, domain: str, info: Any, s: Any) -> dict:
             # A light that is on never reports 0 %.
             out["brightness_pct"] = max(1, round(s.brightness * 100)) if s.state else 0
         if "color_rgb" in a:
-            out["color_rgb"] = {"r": round(s.red * 255), "g": round(s.green * 255),
-                                "b": round(s.blue * 255)}  # fmt: skip
+            # ESPHome keeps the colour at full strength and its dimness in
+            # color_brightness; put them back together so a dim red reads as
+            # dim red, as it was set.
+            cb = s.color_brightness if s.color_brightness else 1.0
+            out["color_rgb"] = {"r": round(s.red * cb * 255), "g": round(s.green * cb * 255),
+                                "b": round(s.blue * cb * 255)}  # fmt: skip
         if "color_temp" in a and s.color_temperature:
             out["color_temp"] = round(1e6 / s.color_temperature)
         if "effect" in a:
@@ -638,9 +642,16 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
         if "color_rgb" in wanted:
             c = wanted["color_rgb"] or {}
             try:
-                kw["rgb"] = tuple(_clamp(c[k], 0, 255) / 255 for k in ("r", "g", "b"))
+                rgb = tuple(_clamp(c[k], 0, 255) / 255 for k in ("r", "g", "b"))
             except (KeyError, TypeError) as err:
                 raise CommandError("color_rgb needs r, g and b, 0–255") from err
+            peak = max(rgb)
+            if peak == 0:
+                raise CommandError("color_rgb 0,0,0 is no colour; send on: false to turn it off")
+            # The colour at full strength, and how dim it is on its own, so
+            # {128,0,0} stays a dim red instead of becoming full red.
+            kw["rgb"] = tuple(v / peak for v in rgb)
+            kw["color_brightness"] = peak
             kw.setdefault("state", True)
         if "color_temp" in wanted:
             k = _clamp(wanted["color_temp"], 1000, 20000)

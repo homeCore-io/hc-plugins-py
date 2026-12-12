@@ -117,6 +117,9 @@ def test_the_light_reads_in_homecore_terms():
         "color_rgb": {"r": 255, "g": 0, "b": 64},
         "effect": "Rainbow",
     }
+    # Dimness kept apart from the colour reads back as the colour that was set.
+    dimred = LightState(key=1, state=True, brightness=1.0, red=1.0, color_brightness=128 / 255)
+    assert values(b, dimred)["color_rgb"] == {"r": 128, "g": 0, "b": 0}
     off = LightState(key=1, state=False, brightness=0.5)
     assert values(b, off)["brightness_pct"] == 0
     # 1/255, as another client may set it: on, so never 0 % (the vocabulary's rule).
@@ -142,7 +145,14 @@ def test_light_commands():
     [c] = command_calls(light, {"brightness_pct": 0})
     assert c.kwargs == {"key": 1, "state": False}
     [c] = command_calls(light, {"color_rgb": {"r": 255, "g": 0, "b": 0}, "transition_ms": 500})
-    assert c.kwargs == {"key": 1, "rgb": (1.0, 0.0, 0.0), "state": True, "transition_length": 0.5}
+    assert c.kwargs == {"key": 1, "rgb": (1.0, 0.0, 0.0), "color_brightness": 1.0, "state": True,
+                        "transition_length": 0.5}  # fmt: skip
+    # A dim colour keeps its dimness: full-strength hue plus colour brightness.
+    [c] = command_calls(light, {"color_rgb": {"r": 128, "g": 64, "b": 0}})
+    assert c.kwargs["rgb"] == (1.0, 0.5, 0.0)
+    assert c.kwargs["color_brightness"] == pytest.approx(128 / 255)
+    with pytest.raises(CommandError):
+        command_calls(light, {"color_rgb": {"r": 0, "g": 0, "b": 0}})
     with pytest.raises(CommandError):
         command_calls(light, {"color_temp": 3000})  # this one has no white channel
     with pytest.raises(CommandError):
