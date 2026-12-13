@@ -427,7 +427,7 @@ def test_a_restart_does_not_blank_what_homecore_holds(make_plugin):
 
 
 def test_a_value_the_board_cannot_read_stays_as_null(make_plugin):
-    # homeCore's partial is a merge patch: null there would delete the key.
+    # homeCore keeps a null in a partial as a null: it goes as one.
     p = make_plugin()
     rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
     client = FakeClient()
@@ -441,6 +441,5 @@ def test_a_value_the_board_cannot_read_stays_as_null(make_plugin):
     assert [json.loads(m) for _, m in p.published("state/partial")] == [{"wifi_signal": -40.0}]
     p.sent.clear()
     p._submit(report(SensorState(key=5, state=0.0, missing_state=True))).result(timeout=5)
-    assert p.published("state/partial") == []
-    whole = json.loads(dict(p.published("state"))["atom-a"])
-    assert "wifi_signal" in whole and whole["wifi_signal"] is None
+    assert [json.loads(m) for _, m in p.published("state/partial")] == [{"wifi_signal": None}]
+    assert p.published("state") == []

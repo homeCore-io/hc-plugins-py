@@ -392,15 +392,9 @@ class BoardLink:
             return
         dev = route[0]
         device_id = self.plugin.device_id(dev.local)
-        known = self.values.setdefault(device_id, {})
-        known.update(values)
-        if any(v is None for v in values.values()):
-            # A partial is a merge patch: null there deletes the key in
-            # homeCore. A value the board can't read now stays, as null, by
-            # saying the whole state instead.
-            self.plugin.publish_state(device_id, {k: known.get(k) for k in dev.state_keys})
-        else:
-            self.plugin.publish_state_partial(device_id, values)
+        self.values.setdefault(device_id, {}).update(values)
+        # A value the board can't read now goes as null: homeCore keeps it.
+        self.plugin.publish_state_partial(device_id, values)
         if route[1] == "event":
             self.plugin.publish_event("esphome_event", {
                 "device_id": device_id,
