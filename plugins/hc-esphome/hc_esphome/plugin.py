@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -51,7 +52,7 @@ from homecore_plugin_sdk import (
     ui,
 )
 
-from . import __version__, builder
+from . import __version__, builder, settings
 from .boards import (
     BoardError,
     BoardRecord,
@@ -204,7 +205,9 @@ def capabilities() -> Capabilities:
                 # Worst case: list 8 s + read config 30 s + try 15 s + start 10 s.
                 timeout_ms=90_000,
             ),
-        ]
+        ],
+        config_schema=settings.CONFIG_SCHEMA,
+        config_descriptor=settings.CONFIG_DESCRIPTOR,
     )
 
 
@@ -228,7 +231,8 @@ def ui_dir() -> str | None:
 
 
 def explain(err: BaseException, host: str, port: int) -> str:
-    """What went wrong connecting to a board, for the person adding it."""
+    """What went wrong connecting to a board: for the person adding it, and in
+    the notice of one that was working and stopped answering."""
     if isinstance(err, InvalidEncryptionKeyAPIError):
         return "the board refused the encryption key; check it against api: encryption: key: in its YAML"
     if isinstance(err, RequiresEncryptionAPIError):
@@ -243,7 +247,7 @@ def explain(err: BaseException, host: str, port: int) -> str:
     if isinstance(err, BadNameAPIError):
         return f"a different board answers at {host}; it may have a new address"
     if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
-        return f"no answer from {host}:{port}; check the address and that the board is powered"
+        return f"no answer from {host}:{port}; check that the board is powered and on Wi-Fi, and its address"
     if isinstance(err, (APIConnectionError, OSError)):
         text = str(err) or type(err).__name__
         if isinstance(err, ConnectionRefusedError) or "Errno 111" in text or "refused" in text.lower():
@@ -252,7 +256,7 @@ def explain(err: BaseException, host: str, port: int) -> str:
                 "has api: (the native API) turned on"
             )
         if "Errno 113" in text or "Errno 101" in text or "unreachable" in text.lower():
-            return f"{host} can't be reached from here; check the address"
+            return f"nothing answers at {host}; check that the board is powered and on Wi-Fi, and its address"
         if "Errno -2" in text or "Name or service not known" in text:
             return f"{host} isn't a name this machine can look up; use the board's IP address"
         return f"couldn't connect to {host}:{port}: {text}"
@@ -291,7 +295,7 @@ class BoardLink:
     async def start(self) -> None:
         r = self.record
         self.client = APIClient(r.host, r.port, None, noise_psk=r.key, client_info=CLIENT_INFO,
-                                expected_name=r.node or None)  # fmt: skip
+                                expected_name=r.node or None, keepalive=float(self.plugin.settings.keepalive_secs))  # fmt: skip
         self.logic = ReconnectLogic(
             client=self.client,
             on_connect=self._on_connect,
@@ -406,6 +410,7 @@ class EspHomePlugin(PluginBase):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
+        self.settings = settings.Settings()
         self.store: BoardStore | None = None
         self.links: dict[str, BoardLink] = {}
         #: homeCore device id → (its board's link, the device).
@@ -795,6 +800,12 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)-8s %(name)s — %(message)s")  # fmt: skip
     plugin = EspHomePlugin.from_config()
+    try:
+        plugin.settings = settings.read(plugin.read_own_config())
+    except ValueError as err:
+        # Exit non-zero: homeCore shows the plugin failed, and the log says why.
+        logger.error("The config file has a wrong setting: %s", err)
+        sys.exit(1)
     plugin.run()
 
 

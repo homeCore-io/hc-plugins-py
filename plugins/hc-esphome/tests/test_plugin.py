@@ -367,3 +367,11 @@ def test_an_unreachable_board_gets_a_notice_only_after_the_grace_period(make_plu
     assert f"board_{rec.id}" in shown[-1]
     p._submit(link._on_connect()).result(timeout=5)
     assert f"board_{rec.id}" not in shown[-1]
+
+
+def test_a_board_that_stops_answering_is_not_blamed_on_its_address():
+    from hc_esphome.plugin import explain
+
+    text = explain(OSError(113, "[Errno 113] No route to host"), "10.0.10.95", 6053)
+    assert "powered" in text and "Wi-Fi" in text and "10.0.10.95" in text
+    assert "powered" in explain(TimeoutError(), "10.0.10.95", 6053)
