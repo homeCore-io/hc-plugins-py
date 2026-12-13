@@ -45,6 +45,9 @@ category = "Devices"
 # One copy serves any number of boards, and every copy would share its
 # boards.json (data_dir_for): homeCore installs no second copy.
 single_instance = true
+# 0.3.7: a null in a partial stays a null, so a reading the board can't give
+# goes as one.
+min_core = "0.3.7"
 
 [tool.ruff]
 line-length = 110

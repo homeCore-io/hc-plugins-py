@@ -39,6 +39,7 @@ description = "Foo lights, over the Foo cloud API"   # → the registry card
 id         = "plugin.foo"
 runtime    = "python"
 entrypoint = "hc_foo.main"
+min_core   = "0.3.7"     # optional: the oldest homeCore it runs on
 ```
 
 `entrypoint` is what the runtime's adapter launches as `python -m <entrypoint>
