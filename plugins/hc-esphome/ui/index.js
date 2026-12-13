@@ -34,6 +34,8 @@ a { color: var(--accent, #9a4a07); }
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const TAG = { connected: ['good', 'Connected'], connecting: ['', 'Connecting'], offline: ['warn', 'Offline'], error: ['bad', 'Not connecting'] };
 
+const FIELD = 'height:36px;padding:0 10px;border-radius:10px;border:1px solid var(--line,#ccc);background:var(--surface,#fff);color:var(--ink,#111)';
+
 class EspHomePage extends HTMLElement {
 	#host;
 	#boards = [];
@@ -47,6 +49,8 @@ class EspHomePage extends HTMLElement {
 	#builderUrl = '';
 	#builderBoards = null;
 	#builderErr = '';
+	#builderUser = '';
+	#builderSignIn = false;
 	#timer;
 	#unsub;
 
@@ -101,6 +105,7 @@ class EspHomePage extends HTMLElement {
 			const url = r.data.builder_url || '';
 			if (url !== this.#builderUrl) this.#builderBoards = null;
 			this.#builderUrl = url;
+			this.#builderUser = r.data.builder_username || '';
 		}
 		if (this.#admin && this.#builderUrl && this.#builderBoards === null) await this.#loadBuilder();
 		this.#draw();
@@ -113,13 +118,14 @@ class EspHomePage extends HTMLElement {
 		this.#builderBoards = bad ? [] : (end.data?.boards ?? []);
 	}
 
-	async #setBuilder(url) {
+	async #setBuilder(url, username = '', password = '') {
 		this.#busy = url ? 'Checking the Device Builder…' : '';
 		this.#draw();
-		const end = await this.#stream('set_builder', { url });
+		const end = await this.#stream('set_builder', { url, username, password });
 		this.#busy = '';
 		if (end.stage !== 'complete') return this.#say(end.message || 'The Device Builder could not be set.');
 		this.#said = '';
+		this.#builderSignIn = false;
 		this.#builderBoards = null;
 		await this.#load();
 	}
@@ -174,8 +180,17 @@ class EspHomePage extends HTMLElement {
 				this.#said = '';
 				break;
 			}
-			case 'builder-use':
-				return this.#setBuilder(this.shadowRoot.querySelector('[name=builder]')?.value.trim() ?? '');
+			case 'builder-use': {
+				const v = (n) => this.shadowRoot.querySelector(`[name=${n}]`)?.value ?? '';
+				return this.#setBuilder(v('builder').trim(), v('builder-user').trim(), v('builder-pass'));
+			}
+			case 'builder-signin':
+				this.#builderSignIn = !this.#builderSignIn;
+				return this.#draw();
+			case 'builder-save': {
+				const v = (n) => this.shadowRoot.querySelector(`[name=${n}]`)?.value ?? '';
+				return this.#setBuilder(this.#builderUrl, v('builder-user').trim(), v('builder-pass'));
+			}
 			case 'builder-stop':
 				return this.#setBuilder('');
 			case 'builder-refresh':
@@ -339,15 +354,22 @@ class EspHomePage extends HTMLElement {
 		}).join('')}
 	</div>
 	${admin ? (this.#builderUrl ? `<div class="hc-card found">
-		<div class="line"><span><b>From the Device Builder</b> <span class="hc-quiet">${esc(this.#builderUrl)}</span></span>
-			<span class="row"><button class="hc-pill" data-do="builder-refresh">Refresh</button><button class="hc-pill" data-do="builder-stop">Stop using it</button></span></div>
+		<div class="line"><span><b>From the Device Builder</b> <span class="hc-quiet">${esc(this.#builderUrl)}${this.#builderUser ? ` · signed in as ${esc(this.#builderUser)}` : ''}</span></span>
+			<span class="row"><button class="hc-pill" data-do="builder-refresh">Refresh</button><button class="hc-pill" data-do="builder-signin">${this.#builderUser ? 'Change sign-in' : 'Sign in'}</button><button class="hc-pill" data-do="builder-stop">Stop using it</button></span></div>
 		${this.#builderErr ? `<p class="err">${esc(this.#builderErr)}</p>` : ''}
+		${this.#builderSignIn ? `<div class="row hc-quiet">
+			<input name="builder-user" placeholder="Username" aria-label="Device Builder username" autocomplete="off" value="${esc(this.#builderUser)}" style="${FIELD}">
+			<input name="builder-pass" type="password" placeholder="${this.#builderUser ? 'Password (empty keeps it)' : 'Password'}" aria-label="Device Builder password" autocomplete="new-password" style="${FIELD}">
+			<button class="hc-pill" data-do="builder-save">Save</button>
+			<span>Empty username for a Device Builder without a password.</span></div>` : ''}
 		${(this.#builderBoards ?? []).map((x, i) => `<div class="line">
 			<span><b>${esc(x.name)}</b> <span class="hc-quiet">${esc(x.configuration)}${x.ip ? ` · ${esc(x.ip)}` : ''}${x.encrypted ? '' : ' · no encryption key set'}</span></span>
 			${x.added ? '<span class="hc-tag good">Added</span>' : `<button class="hc-pill" data-do="builder-add" data-i="${i}" ${x.encrypted ? '' : 'disabled'}>Add</button>`}
 		</div>`).join('')}
 		${this.#builderBoards && !this.#builderBoards.length && !this.#builderErr ? '<p class="hc-quiet">No boards in the Device Builder yet.</p>' : ''}
-	</div>` : `<div class="row hc-quiet"><input name="builder" placeholder="http://192.168.1.5:6052" aria-label="Device Builder address" style="height:36px;padding:0 10px;border-radius:10px;border:1px solid var(--line,#ccc);background:var(--surface,#fff);color:var(--ink,#111);min-width:240px">
+	</div>` : `<div class="row hc-quiet"><input name="builder" placeholder="http://192.168.1.5:6052" aria-label="Device Builder address" style="${FIELD};min-width:240px">
+		<input name="builder-user" placeholder="Username, if it has one" aria-label="Device Builder username" autocomplete="off" style="${FIELD}">
+		<input name="builder-pass" type="password" placeholder="Password" aria-label="Device Builder password" autocomplete="new-password" style="${FIELD}">
 		<button class="hc-pill" data-do="builder-use">Use ESPHome's Device Builder</button>
 		<span>Add its boards without copying keys.</span></div>`) : ''}
 	${admin ? `<label class="row hc-quiet"><button class="hc-pill" data-do="discovery">${this.#discovery ? 'Stop finding boards on the network' : 'Find boards on the network (mDNS)'}</button>
