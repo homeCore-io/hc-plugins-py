@@ -151,6 +151,9 @@ def test_light_commands():
     [c] = command_calls(light, {"color_rgb": {"r": 128, "g": 64, "b": 0}})
     assert c.kwargs["rgb"] == (1.0, 0.5, 0.0)
     assert c.kwargs["color_brightness"] == pytest.approx(128 / 255)
+    # A command as homeCore sends it carries its correlation id and _hc envelope.
+    [c] = command_calls(light, {"on": True, "brightness_pct": 40, "correlation_id": "x", "_hc": {}})
+    assert c.kwargs == {"key": 1, "state": True, "brightness": 0.4}
     with pytest.raises(CommandError):
         command_calls(light, {"color_rgb": {"r": 0, "g": 0, "b": 0}})
     with pytest.raises(CommandError):
@@ -163,7 +166,7 @@ def test_board_commands():
     b = build_board(INFO, entities())
     [c] = command_calls(b.board, {"action": "press_restart"})
     assert (c.method, c.kwargs) == ("button_command", {"key": 6})
-    [c] = command_calls(b.board, {"level": 10})
+    [c] = command_calls(b.board, {"level": 10, "correlation_id": "x"})
     assert (c.method, c.kwargs) == ("number_command", {"key": 8, "state": 10})
     # Out of range is refused, not quietly turned into the nearest end.
     with pytest.raises(CommandError, match="outside"):

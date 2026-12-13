@@ -628,6 +628,15 @@ def _controllable_values(dev: Device, domain: str, info: Any, s: Any) -> dict:
 # ── commands ────────────────────────────────────────────────────────────────
 
 
+# Fields homeCore adds to every command for its own bookkeeping, never settings.
+_ENVELOPE = frozenset({"correlation_id"})
+
+
+def _settings(payload: dict) -> dict:
+    """A command's settings: everything but ``_``-prefixed keys and homeCore's envelope."""
+    return {k: v for k, v in payload.items() if not k.startswith("_") and k not in _ENVELOPE}
+
+
 def command_calls(dev: Device, payload: dict) -> list[Call]:
     """The calls a homeCore command becomes on the board.
 
@@ -653,7 +662,7 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
         if action == "toggle" and d in ("light", "switch", "fan"):
             raise CommandError("toggle needs the current state; send on: true or false")
         raise CommandError(f"{dev.name} has no action {action!r}")
-    wanted = {k: v for k, v in payload.items() if not k.startswith("_")}
+    wanted = _settings(payload)
     unknown = [k for k in wanted if k not in dev.attributes or not dev.attributes[k]["writable"]]
     if unknown:
         raise CommandError(f"{dev.name} can't be set: {', '.join(sorted(unknown))}")
@@ -765,9 +774,7 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
             raise CommandError(f"{dev.name} has no action {action!r}")
         return [Call("button_command", _ref(btn))]
     calls = []
-    for name, value in payload.items():
-        if name.startswith("_"):
-            continue
+    for name, value in _settings(payload).items():
         attr = dev.attributes.get(name)
         if attr is None or not attr["writable"]:
             raise CommandError(f"{dev.name} can't be set: {name}")
