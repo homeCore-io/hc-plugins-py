@@ -38,6 +38,11 @@ class BoardRecord:
     #: still remove them: when the board is removed before it connects, or
     #: when it comes back without an entity it had.
     devices: list[str] = field(default_factory=list)
+    #: The state names each device was last declared with, by device id. A
+    #: name the board no longer has (a sensor renamed or removed in its YAML)
+    #: is removed from homeCore when it comes back; otherwise homeCore would
+    #: keep it with its last value.
+    keys: dict[str, list[str]] = field(default_factory=dict)
 
     def public(self) -> dict:
         out = asdict(self)
@@ -182,7 +187,7 @@ class BoardStore:
             for b in self._doc.boards:
                 if b.id == board_id:
                     for k, v in changes.items():
-                        if v is not None and k in ("host", "port", "key", "name", "node", "devices"):
+                        if v is not None and k in ("host", "port", "key", "name", "node", "devices", "keys"):
                             setattr(b, k, v)
                     self._save()
                     return BoardRecord(**asdict(b))

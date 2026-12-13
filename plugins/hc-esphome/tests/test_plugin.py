@@ -443,3 +443,35 @@ def test_a_value_the_board_cannot_read_stays_as_null(make_plugin):
     p._submit(report(SensorState(key=5, state=0.0, missing_state=True))).result(timeout=5)
     assert [json.loads(m) for _, m in p.published("state/partial")] == [{"wifi_signal": None}]
     assert p.published("state") == []
+
+
+def test_a_name_the_board_no_longer_has_is_removed(make_plugin):
+    # Renamed or removed in the board's YAML: homeCore would keep the old
+    # name, with its last value, unless it is removed by name.
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    connect(p, rec, FakeClient())
+    rec = p.store.get(rec.id)
+    assert rec.keys["esphome.atom-a"]  # the names are remembered
+    old = dict(rec.keys)
+    old["esphome.atom-a"] = old["esphome.atom-a"] + ["wi-fi_signal"]
+    p.store.update(rec.id, keys=old)
+    p2 = make_plugin()
+    p2.store = p.store
+    connect(p2, p2.store.get(rec.id), FakeClient())
+    removals = [json.loads(m) for d, m in p2.published("state/partial") if d == "atom-a"]
+    assert removals == [{"_hc": {"remove": ["wi-fi_signal"]}}]
+    assert "wi-fi_signal" not in p2.store.get(rec.id).keys["esphome.atom-a"]
+
+
+def test_names_saved_before_this_version_remove_nothing(make_plugin):
+    # A record without names (an older plugin wrote it) can't say what went.
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    connect(p, rec, FakeClient())
+    p.store.update(rec.id, keys={})
+    p2 = make_plugin()
+    p2.store = p.store
+    connect(p2, p2.store.get(rec.id), FakeClient())
+    assert p2.published("state/partial") == []
+    assert p2.store.get(rec.id).keys  # and they're saved from now on

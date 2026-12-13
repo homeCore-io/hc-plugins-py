@@ -49,6 +49,7 @@ from homecore_plugin_sdk import (
     PluginNotice,
     RequiresRole,
     StreamContext,
+    removal_patch,
     ui,
 )
 
@@ -487,6 +488,7 @@ class EspHomePlugin(PluginBase):
         if board is None:
             return
         ids = set()
+        keys: dict[str, list[str]] = {}
         with self._dev_lock:
             for dev in board.all_devices():
                 device_id = self.device_id(dev.local)
@@ -509,14 +511,24 @@ class EspHomePlugin(PluginBase):
             if device_id not in link.record.devices and device_id not in link.device_ids:
                 known = dict(link.values.get(device_id, {}))
                 self.publish_state(device_id, {k: known.get(k) for k in dev.state_keys})
+            else:
+                # A name it had and no longer has: homeCore would keep it,
+                # with its last value, so it's removed by name.
+                retired = [k for k in link.record.keys.get(device_id, []) if k not in dev.state_keys]
+                if retired:
+                    logger.info(
+                        "Board %s: %s no longer has %s; removing", board.node, device_id, ", ".join(retired)
+                    )
+                    self.publish_state_partial(device_id, removal_patch(*retired))
+            keys[device_id] = sorted(dev.state_keys)
             self.publish_availability(device_id, link.status == "connected")
         for device_id in gone:
             logger.info("Board %s no longer has %s; removing it", board.node, device_id)
             self.unregister_device(device_id)
         link.device_ids = ids
-        if self.store is not None and set(link.record.devices) != ids:
+        if self.store is not None and (set(link.record.devices) != ids or link.record.keys != keys):
             try:
-                link.record = self.store.update(link.record.id, devices=sorted(ids))
+                link.record = self.store.update(link.record.id, devices=sorted(ids), keys=keys)
             except BoardError:
                 pass  # removed meanwhile
 

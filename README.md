@@ -61,3 +61,10 @@ here, and a well-formed tarball proves nothing about whether the plugin starts.
 The Python version and manylinux baseline are defaults in **hc-scripts**, not
 per plugin, so bumping the interpreter moves the whole fleet in one edit and no
 plugin drifts onto its own.
+
+## The SDK is pinned per plugin
+
+Each plugin builds with the SDK tag its `pyproject.toml` pins in
+`[tool.uv.sources]`, the one its tests ran against; the release reads it from
+there and refuses a plugin that pins none. Raise the tag and the
+`homecore-plugin-sdk>=` floor together.

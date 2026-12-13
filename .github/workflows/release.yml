@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       plugin_dir: ${{ steps.pick.outputs.plugin_dir }}
+      sdk_ref: ${{ steps.pick.outputs.sdk_ref }}
     steps:
       - uses: actions/checkout@v7
       - id: pick
@@ -45,12 +46,25 @@ jobs:
             echo "::error::$dir has no pyproject.toml — tag `hc-<name>-v<version>` where <name> matches a directory under plugins/"
             exit 1
           fi
-          echo "plugin_dir=$dir" >> "$GITHUB_OUTPUT"
-          echo "Releasing $dir"
+          # The SDK each plugin is built with is the tag its pyproject pins
+          # ([tool.uv.sources]), the one its tests ran against. Left to the
+          # shared workflow's default, a plugin ships an SDK older than it
+          # was written for (hc-mcp's 0.2.0 tag failed that way).
+          sdk_ref="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb")).get("tool",{}).get("uv",{}).get("sources",{}).get("homecore-plugin-sdk",{}).get("tag",""))' "$dir/pyproject.toml")"
+          if [ -z "$sdk_ref" ]; then
+            echo "::error::$dir/pyproject.toml pins no SDK tag: give [tool.uv.sources] homecore-plugin-sdk a tag"
+            exit 1
+          fi
+          {
+            echo "plugin_dir=$dir"
+            echo "sdk_ref=$sdk_ref"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $dir with SDK $sdk_ref"
 
   release:
     needs: resolve
     uses: homeCore-io/hc-scripts/.github/workflows/python-release.yml@main
     with:
       plugin_dir: ${{ needs.resolve.outputs.plugin_dir }}
+      sdk_ref: ${{ needs.resolve.outputs.sdk_ref }}
     secrets: inherit
