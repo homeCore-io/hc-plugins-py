@@ -394,7 +394,7 @@ def test_each_device_gets_a_whole_state_with_null_for_what_the_board_has_not_sai
     assert light and set(light.values()) == {None} and "transition_ms" not in light
 
 
-def test_a_broker_reconnect_keeps_the_values_the_board_reported(make_plugin):
+def test_a_broker_reconnect_keeps_what_homecore_holds(make_plugin):
     p = make_plugin()
     rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
     client = FakeClient()
@@ -409,8 +409,21 @@ def test_a_broker_reconnect_keeps_the_values_the_board_reported(make_plugin):
     p.sent.clear()
     p._started = True
     p.on_connect()
-    whole = {local: json.loads(m) for local, m in p.published("state")}
-    assert whole["atom-a_switch_relay"] == {"on": True}
+    # A device homeCore already has: no whole state, which would replace
+    # what homeCore holds (the last event, which the board never says again).
+    assert p.published("state") == []
+
+
+def test_a_restart_does_not_blank_what_homecore_holds(make_plugin):
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    connect(p, rec, FakeClient())
+    assert p.published("state")  # new devices: their whole state once
+    # The plugin starts again: the board's devices are remembered.
+    p2 = make_plugin()
+    p2.store = p.store
+    connect(p2, p2.store.get(rec.id), FakeClient())
+    assert p2.published("state") == []
 
 
 def test_a_value_the_board_cannot_read_stays_as_null(make_plugin):

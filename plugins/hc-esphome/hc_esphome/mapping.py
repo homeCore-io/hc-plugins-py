@@ -123,7 +123,13 @@ SENSOR_TERMS = {
     "battery": "battery_pct",
     "carbon_dioxide": "co2",
     "wind_speed": "wind_speed",
+    # In dBm only (a signal_strength in % is something else): Z-Wave's name.
+    "signal_strength": "rssi",
 }
+
+#: Shared names that are about the board itself, so a diagnostic reading
+#: takes them too (unlike `temperature`, which is the temperature *here*).
+HEALTH_TERMS = frozenset({"rssi", "battery_pct"})
 
 #: A binary sensor's device_class → homeCore's shared name for it.
 BINARY_TERMS = {
@@ -318,6 +324,9 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
     subs = {d.device_id: d.name for d in info.devices}
 
     def free(*names: str) -> str:
+        # An attribute name is snake case: ESPHome's object ids keep the
+        # hyphens of names like "Wi-Fi signal".
+        names = tuple(n.replace("-", "_") if n else n for n in names)
         for n in names:
             if n and n not in taken:
                 taken.add(n)
@@ -348,9 +357,12 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
         cat = e.entity_category
         if domain == "sensor":
             term = SENSOR_TERMS.get(e.device_class)
+            if term == "rssi" and e.unit_of_measurement != "dBm":
+                term = None
             # A diagnostic reading (the chip's own temperature) keeps its own
-            # name: `temperature` is the temperature *here*.
-            shared = term if cat != EntityCategory.DIAGNOSTIC else None
+            # name: `temperature` is the temperature *here*. One about the
+            # board itself (its signal, its battery) takes the shared name.
+            shared = term if cat != EntityCategory.DIAGNOSTIC or term in HEALTH_TERMS else None
             name = free(shared, oid) if shared else free(oid, f"{oid}_{domain}")
             unit = _TERM_UNIT.get(term) or e.unit_of_measurement or None
             board.attributes[name] = _attr("float", label=label, unit=unit, category=cat)

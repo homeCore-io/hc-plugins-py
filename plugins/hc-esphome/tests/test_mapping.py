@@ -59,9 +59,10 @@ def entities():
             accuracy_decimals=1,
         ),
         SensorInfo(
-            object_id="wifi_signal",
+            object_id="wi-fi_signal",
             key=5,
-            name="WiFi signal",
+            name="Wi-Fi signal",
+            device_class="signal_strength",
             unit_of_measurement="dBm",
             entity_category=EntityCategory.DIAGNOSTIC,
         ),
@@ -88,7 +89,7 @@ def test_a_board_becomes_one_device_plus_one_per_controllable():
     a = b.board.attributes
     # The room's temperature gets the shared name; the chip's (diagnostic)
     # keeps its own, still in °C.
-    assert set(a) >= {"temperature", "chip_temp", "button", "wifi_signal", "press", "press_at",
+    assert set(a) >= {"temperature", "chip_temp", "button", "rssi", "press", "press_at",
                       "level", "mode"}  # fmt: skip
     assert a["chip_temp"]["unit"] == "°C"
     assert a["chip_temp"]["category"] == "diagnostic"
@@ -288,3 +289,14 @@ def test_climate_in_fahrenheit_reads_and_writes_celsius():
     assert c.kwargs["target_temperature"] == pytest.approx(69.8)
     with pytest.raises(CommandError, match="outside"):
         command_calls(dev, {"setpoint": 35})
+
+
+def test_signal_strength_takes_the_shared_name_and_names_have_no_hyphens():
+    b = build_board(INFO, entities())
+    assert "rssi" in b.board.attributes and b.board.attributes["rssi"]["unit"] == "dBm"
+    assert values(b, SensorState(key=5, state=-41.0)) == {"rssi": -41.0}
+    assert not [n for d in b.all_devices() for n in d.attributes if "-" in n]
+    # A signal_strength in % is not dBm: it keeps its own name, made snake case.
+    pct = [SensorInfo(object_id="link-quality", key=20, name="Link quality",
+                      device_class="signal_strength", unit_of_measurement="%")]  # fmt: skip
+    assert "link_quality" in build_board(INFO, pct).board.attributes

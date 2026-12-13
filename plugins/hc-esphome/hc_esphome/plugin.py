@@ -505,12 +505,16 @@ class EspHomePlugin(PluginBase):
             device_id = self.device_id(dev.local)
             self.register_device_full(device_id, dev.name, device_type=dev.device_type)
             self.register_device_schema(device_id, dev.schema())
-            # The whole state once, then partials as the board reports: a value
-            # it hasn't reported yet (an empty text, an event not yet fired) is
-            # null, not missing. From what it last said, so saying the devices
-            # again after a broker reconnect keeps their values.
-            known = dict(link.values.get(device_id, {}))
-            self.publish_state(device_id, {k: known.get(k) for k in dev.state_keys})
+            # A device homeCore has never had gets its whole state once, so a
+            # value the board hasn't reported yet (an empty text, an event not
+            # yet fired) is null, not missing. One it already has keeps what
+            # homeCore holds: a whole state replaces it, which would blank
+            # every reading until the board says them again (a blip in
+            # history, a "changed" for automations) and lose the last event,
+            # which the board never says again. Partials follow either way.
+            if device_id not in link.record.devices and device_id not in link.device_ids:
+                known = dict(link.values.get(device_id, {}))
+                self.publish_state(device_id, {k: known.get(k) for k in dev.state_keys})
             self.publish_availability(device_id, link.status == "connected")
         for device_id in gone:
             logger.info("Board %s no longer has %s; removing it", board.node, device_id)
