@@ -1,0 +1,847 @@
+"""hc-esphome: ESPHome boards in homeCore, over ESPHome's native API.
+
+Run it the way homeCore runs every plugin, with its config file as argv[1]::
+
+    python -m hc_esphome.plugin /path/to/config.toml
+
+Boards are added on the plugin's page: the board's address and its API
+encryption key (``api: encryption: key:`` in its YAML). Each board keeps one
+connection open; its states are pushed, not polled, and it reconnects by
+itself when the board comes back.
+
+Where it keeps the board list: its data folder, in order
+``HC_ESPHOME_DATA_DIR``; for a plugin in a runtime (config at
+``.../plugins/<id>/<version>/config.toml``) the plugin's own folder above the
+versions, ``.../plugins/<id>/data``, so an upgrade keeps it; else
+``esphome-data`` beside the config file.
+
+**Finding boards on the network (mDNS)** is off until an admin turns it on
+here. It needs the plugin runtime on the host's network to see the boards'
+announcements. Boards added by address never use mDNS.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+import threading
+import time
+from concurrent.futures import Future
+from typing import Any
+
+from aioesphomeapi import (
+    APIClient,
+    APIConnectionError,
+    BadNameAPIError,
+    DeviceInfo,
+    EncryptionPlaintextAPIError,
+    InvalidAuthAPIError,
+    InvalidEncryptionKeyAPIError,
+    ReconnectLogic,
+    RequiresEncryptionAPIError,
+)
+from homecore_plugin_sdk import (
+    Action,
+    Capabilities,
+    PluginBase,
+    PluginNotice,
+    RequiresRole,
+    StreamContext,
+    removal_patch,
+    ui,
+)
+
+from . import __version__, builder, settings
+from .boards import (
+    BoardError,
+    BoardRecord,
+    BoardStore,
+    check_host,
+    check_key,
+    check_port,
+)
+from .mapping import (
+    Board,
+    CommandError,
+    Device,
+    build_board,
+    command_calls,
+    node_of,
+    state_values,
+)
+
+logger = logging.getLogger("hc_esphome")
+
+PLUGIN_ID = "plugin.esphome"
+CLIENT_INFO = "homeCore"
+#: How long adding a board may take to answer.
+PROBE_SECS = 12.0
+#: How long the mDNS look for boards lasts.
+DISCOVER_SECS = 5.0
+#: How long a board may be unreachable before it gets a notice: long enough
+#: for the plugin starting up, a reboot or a firmware update (OTA) to finish
+#: without crying wolf. The page shows the board's state at once regardless.
+NOTICE_GRACE_SECS = 90.0
+SERVICE = "_esphomelib._tcp.local."
+DOCS = "https://homecore.io/docs/plugins/esphome"
+
+_BOARD_ID = {"type": "string", "pattern": "^[0-9a-f]{8}$"}
+
+
+def capabilities() -> Capabilities:
+    return Capabilities(
+        actions=[
+            Action(
+                id="boards",
+                label="Boards",
+                description="The ESPHome boards added here, and how each one is doing.",
+                requires_role=RequiresRole.READ_ONLY,
+            ),
+            Action(
+                id="add_board",
+                label="Add a board",
+                description=(
+                    "Connect to an ESPHome board by its address and API encryption key, and add its devices."
+                ),
+                params={
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string", "minLength": 1},
+                        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                        "key": {"type": "string", "minLength": 1},
+                        "name": {"type": "string", "maxLength": 64},
+                    },
+                    "required": ["host", "key"],
+                },
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=30_000,
+            ),
+            Action(
+                id="update_board",
+                label="Change a board",
+                description="A board's name, address or key. A new address or key is tried first.",
+                params={
+                    "type": "object",
+                    "properties": {
+                        "id": _BOARD_ID,
+                        "host": {"type": "string"},
+                        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                        "key": {"type": "string"},
+                        "name": {"type": "string", "maxLength": 64},
+                    },
+                    "required": ["id"],
+                },
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=30_000,
+            ),
+            Action(
+                id="remove_board",
+                label="Remove a board",
+                description="Disconnect a board and remove its devices from homeCore.",
+                params={"type": "object", "properties": {"id": _BOARD_ID}, "required": ["id"]},
+                # Streamed: it waits on the board, which must not hold up the
+                # plugin's message handling (device commands) meanwhile.
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=30_000,
+            ),
+            Action(
+                id="set_discovery",
+                label="Find boards on the network",
+                description="Turn looking for boards over mDNS on or off.",
+                params={
+                    "type": "object",
+                    "properties": {"enabled": {"type": "boolean"}},
+                    "required": ["enabled"],
+                },
+                requires_role=RequiresRole.ADMIN,
+            ),
+            Action(
+                id="discover",
+                label="Look for boards",
+                description="Listen for ESPHome boards announcing themselves on the network.",
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=30_000,
+            ),
+            Action(
+                id="set_builder",
+                label="Use a Device Builder",
+                description=(
+                    "Where ESPHome's Device Builder is, to add its boards without copying keys. "
+                    "Empty to stop using one."
+                ),
+                params={"type": "object", "properties": {"url": {"type": "string"}}},
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=15_000,
+            ),
+            Action(
+                id="builder_boards",
+                label="Device Builder boards",
+                description="The boards in the Device Builder, and which are added here.",
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                timeout_ms=15_000,
+            ),
+            Action(
+                id="add_from_builder",
+                label="Add a board from the Device Builder",
+                description="Add one of the Device Builder's boards, with the key from its YAML.",
+                params={
+                    "type": "object",
+                    "properties": {
+                        "configuration": {"type": "string", "minLength": 1},
+                        "host": {"type": "string"},
+                        "name": {"type": "string", "maxLength": 64},
+                    },
+                    "required": ["configuration"],
+                },
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                # Worst case: list 8 s + read config 30 s + try 15 s + start 10 s.
+                timeout_ms=90_000,
+            ),
+        ],
+        config_schema=settings.CONFIG_SCHEMA,
+        config_descriptor=settings.CONFIG_DESCRIPTOR,
+    )
+
+
+def data_dir_for(config_path: str | None, own_id: str = PLUGIN_ID) -> str:
+    env = os.environ.get("HC_ESPHOME_DATA_DIR")
+    if env:
+        return env
+    base = os.path.dirname(os.path.abspath(config_path)) if config_path else os.getcwd()
+    version_dir, plugin_dir = base, os.path.dirname(base)
+    if os.path.basename(plugin_dir) in (PLUGIN_ID, own_id) and os.path.basename(version_dir):
+        return os.path.join(plugin_dir, "data")
+    return os.path.join(base, "esphome-data")
+
+
+def ui_dir() -> str | None:
+    found = ui.find_dir(__file__)
+    if found:
+        return found
+    here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ui")
+    return here if os.path.isfile(os.path.join(here, "manifest.json")) else None
+
+
+def explain(err: BaseException, host: str, port: int) -> str:
+    """What went wrong connecting to a board: for the person adding it, and in
+    the notice of one that was working and stopped answering."""
+    if isinstance(err, InvalidEncryptionKeyAPIError):
+        return "the board refused the encryption key; check it against api: encryption: key: in its YAML"
+    if isinstance(err, RequiresEncryptionAPIError):
+        return "the board wants an encryption key; give the one from its YAML"
+    if isinstance(err, EncryptionPlaintextAPIError):
+        return (
+            "the board has no encryption key set. ESPHome needs one since 2026.1: "
+            "add api: encryption: key: to its YAML and flash it again"
+        )
+    if isinstance(err, InvalidAuthAPIError):
+        return "the board refused to log in"
+    if isinstance(err, BadNameAPIError):
+        return f"a different board answers at {host}; it may have a new address"
+    if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
+        return f"no answer from {host}:{port}; check that the board is powered and on Wi-Fi, and its address"
+    if isinstance(err, (APIConnectionError, OSError)):
+        text = str(err) or type(err).__name__
+        if isinstance(err, ConnectionRefusedError) or "Errno 111" in text or "refused" in text.lower():
+            return (
+                f"{host} refused port {port}. Check the port, and that the board's YAML "
+                "has api: (the native API) turned on"
+            )
+        if "Errno 113" in text or "Errno 101" in text or "unreachable" in text.lower():
+            return f"nothing answers at {host}; check that the board is powered and on Wi-Fi, and its address"
+        if "Errno -2" in text or "Name or service not known" in text:
+            return f"{host} isn't a name this machine can look up; use the board's IP address"
+        return f"couldn't connect to {host}:{port}: {text}"
+    return str(err) or type(err).__name__
+
+
+class BoardLink:
+    """One board's connection, kept open; its devices follow it."""
+
+    def __init__(self, plugin: EspHomePlugin, record: BoardRecord) -> None:
+        self.plugin = plugin
+        self.record = record
+        self.client: APIClient | None = None
+        self.logic: ReconnectLogic | None = None
+        self.board: Board | None = None
+        self.info: DeviceInfo | None = None
+        #: The entities it reported when it last connected.
+        self.entities: list = []
+        #: homeCore device id → the latest values the board reported for it,
+        #: for the whole state said when its devices are (said again).
+        self.values: dict[str, dict] = {}
+        self.status = "connecting"
+        self.error = ""
+        #: When it was last seen to go away (or started trying), for the
+        #: notice's grace period; None while connected.
+        self.down_since: float | None = time.monotonic()
+        self.device_ids: set[str] = set(record.devices)
+
+    def public(self) -> dict:
+        out = self.record.public()
+        out.update(status=self.status, error=self.error or None,
+                   board_name=self.info.friendly_name or self.info.name if self.info else None,
+                   esphome_version=self.info.esphome_version if self.info else None,
+                   model=self.info.model if self.info else None,
+                   devices=len(self.device_ids),
+                   skipped=self.board.skipped if self.board else [])  # fmt: skip
+        return out
+
+    async def start(self) -> None:
+        r = self.record
+        self.client = APIClient(r.host, r.port, None, noise_psk=r.key, client_info=CLIENT_INFO,
+                                expected_name=r.node or None, keepalive=float(self.plugin.settings.keepalive_secs))  # fmt: skip
+        self.logic = ReconnectLogic(
+            client=self.client,
+            on_connect=self._on_connect,
+            on_disconnect=self._on_disconnect,
+            on_connect_error=self._on_connect_error,
+            name=r.node or None,
+            zeroconf_wake=False,
+        )
+        await self.logic.start()
+
+    async def stop(self) -> None:
+        if self.logic is not None:
+            await self.logic.stop()
+        if self.client is not None:
+            try:
+                # Says goodbye without waiting 10 s for an answer a board that
+                # just dropped off can't give.
+                await self.client.disconnect(force=True)
+            except Exception as err:  # noqa: BLE001  # already gone is fine
+                logger.debug("Disconnecting %s: %s", self.record.host, err)
+
+    async def _on_connect(self) -> None:
+        assert self.client is not None
+        try:
+            await self._connected()
+        except Exception as err:
+            # Raised out of here, ReconnectLogic's connect task ends with the
+            # session up and nothing subscribed, and never tries again. Drop
+            # the session instead: it reconnects, as after any disconnect.
+            self.status = "error"
+            self.error = explain(err, self.record.host, self.record.port)
+            logger.warning("Board %s at %s: reading it failed: %s", self.record.node or self.record.id,
+                           self.record.host, self.error,
+                           exc_info=not isinstance(err, APIConnectionError))  # fmt: skip
+            self.plugin.refresh_notices()
+            await self.client.disconnect()
+
+    async def _connected(self) -> None:
+        assert self.client is not None
+        info, entities, _services = await self.client.device_info_and_list_entities()
+        board = build_board(info, entities, title=self.record.name or None)
+        if not self.record.node:
+            self.record = self.plugin.store.update(self.record.id, node=board.node)
+        self.info, self.board, self.entities = info, board, entities
+        self.status, self.error = "connected", ""
+        self.down_since = None
+        logger.info("Board %s connected at %s (ESPHome %s, %d entities)",
+                    board.node, self.record.host, info.esphome_version, len(entities))  # fmt: skip
+        if board.skipped:
+            logger.info("Board %s: not shown in homeCore yet: %s", board.node, ", ".join(board.skipped))
+        self.plugin.declare(self)
+        self.client.subscribe_states(self._on_state)
+        self.plugin.refresh_notices()
+
+    def _went_away(self) -> None:
+        if self.down_since is None:
+            self.down_since = time.monotonic()
+            # Look again when the grace period is up, so the notice comes
+            # then even if nothing else happens meanwhile.
+            asyncio.get_running_loop().call_later(NOTICE_GRACE_SECS + 1, self.plugin.refresh_notices)
+
+    async def _on_disconnect(self, expected: bool) -> None:
+        self.status = "offline"
+        self._went_away()
+        if not expected:
+            logger.warning("Board %s at %s dropped off", self.record.node or self.record.id, self.record.host)
+        self.plugin.set_available(self, False)
+        self.plugin.refresh_notices()
+
+    async def _on_connect_error(self, err: Exception) -> None:
+        self.status = "error"
+        self._went_away()
+        self.error = explain(err, self.record.host, self.record.port)
+        logger.warning("Board %s at %s: %s", self.record.node or self.record.id, self.record.host, self.error)
+        # Unreachable: say so, though homeCore may still hold "online" from a
+        # run that ended without a goodbye.
+        self.plugin.set_available(self, False)
+        self.plugin.refresh_notices()
+
+    def _on_state(self, state: Any) -> None:
+        board = self.board
+        if board is None:
+            return
+        route = board.route(state)
+        if route is None:
+            return
+        try:
+            values = state_values(route, state)
+        except Exception:
+            logger.exception("Board %s: couldn't read a state of %s", board.node, route[2].name)
+            return
+        dev = route[0]
+        device_id = self.plugin.device_id(dev.local)
+        self.values.setdefault(device_id, {}).update(values)
+        # A value the board can't read now goes as null: homeCore keeps it.
+        self.plugin.publish_state_partial(device_id, values)
+        if route[1] == "event":
+            self.plugin.publish_event("esphome_event", {
+                "device_id": device_id,
+                "event": route[3],
+                "event_type": getattr(state, "event_type", ""),
+                "board": board.node,
+            })  # fmt: skip
+
+    def send(self, calls: list) -> None:
+        """Make calls on the board's client; in the event loop."""
+        assert self.client is not None
+        for c in calls:
+            getattr(self.client, c.method)(**c.kwargs)
+
+
+class EspHomePlugin(PluginBase):
+    PLUGIN_ID = PLUGIN_ID
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.settings = settings.Settings()
+        self.store: BoardStore | None = None
+        self.links: dict[str, BoardLink] = {}
+        #: homeCore device id → (its board's link, the device).
+        self.devices: dict[str, tuple[BoardLink, Device]] = {}
+        self._dev_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._started = False
+
+    # ── life ──────────────────────────────────────────────────────────────
+
+    def on_connect(self) -> None:
+        if self._started:
+            # A reconnect to the broker: say the boards' devices again.
+            for link in list(self.links.values()):
+                if link.board is not None:
+                    self.declare(link)
+            return
+        self._started = True
+        data = data_dir_for(self._bootstrap_config_path, self.PLUGIN_ID)
+        self.store = BoardStore(os.path.join(data, "boards.json"))
+        d = ui_dir()
+        if d:
+            self.with_ui_dir(d, __version__)
+        self.enable_management(version=__version__, capabilities=capabilities())
+        self._loop = asyncio.new_event_loop()
+        threading.Thread(target=self._loop.run_forever, name="esphome", daemon=True).start()
+        for rec in self.store.all():
+            self._submit(self._start_link(rec)).add_done_callback(self._started_link)
+        self.refresh_notices()
+        # The first notices wait out the grace period; look again after it.
+        self._loop.call_soon_threadsafe(self._loop.call_later, NOTICE_GRACE_SECS + 1, self.refresh_notices)
+
+    def _started_link(self, fut: Future) -> None:
+        err = fut.exception()
+        if err is not None:
+            logger.error("Starting a board's connection failed: %s", str(err) or type(err).__name__,
+                         exc_info=err)  # fmt: skip
+        self.publish_plugin_status("active")
+
+    def on_stop(self) -> None:
+        if self._loop is None:
+            return
+        fut = self._submit(self._stop_all())
+        try:
+            fut.result(timeout=5)
+        except Exception as err:  # noqa: BLE001  # stopping anyway
+            logger.warning("Stopping the boards: %s", str(err) or type(err).__name__)
+
+    def _submit(self, coro: Any) -> Future:
+        assert self._loop is not None
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+
+    async def _start_link(self, rec: BoardRecord) -> BoardLink:
+        link = BoardLink(self, rec)
+        self.links[rec.id] = link
+        await link.start()
+        return link
+
+    async def _stop_all(self) -> None:
+        await asyncio.gather(*(link.stop() for link in self.links.values()), return_exceptions=True)
+
+    # ── devices ───────────────────────────────────────────────────────────
+
+    def declare(self, link: BoardLink) -> None:
+        """Register a board's devices, drop ones it no longer has, say whether
+        they are available (said again after a broker reconnect, so an
+        offline board's devices stay offline)."""
+        board = link.board
+        if board is None:
+            return
+        ids = set()
+        keys: dict[str, list[str]] = {}
+        with self._dev_lock:
+            for dev in board.all_devices():
+                device_id = self.device_id(dev.local)
+                ids.add(device_id)
+                self.devices[device_id] = (link, dev)
+            gone = link.device_ids - ids
+            for device_id in gone:
+                self.devices.pop(device_id, None)
+        for dev in board.all_devices():
+            device_id = self.device_id(dev.local)
+            self.register_device_full(device_id, dev.name, device_type=dev.device_type)
+            self.register_device_schema(device_id, dev.schema())
+            # A device homeCore has never had gets its whole state once, so a
+            # value the board hasn't reported yet (an empty text, an event not
+            # yet fired) is null, not missing. One it already has keeps what
+            # homeCore holds: a whole state replaces it, which would blank
+            # every reading until the board says them again (a blip in
+            # history, a "changed" for automations) and lose the last event,
+            # which the board never says again. Partials follow either way.
+            if device_id not in link.record.devices and device_id not in link.device_ids:
+                known = dict(link.values.get(device_id, {}))
+                self.publish_state(device_id, {k: known.get(k) for k in dev.state_keys})
+            else:
+                # A name it had and no longer has: homeCore would keep it,
+                # with its last value, so it's removed by name.
+                retired = [k for k in link.record.keys.get(device_id, []) if k not in dev.state_keys]
+                if retired:
+                    logger.info(
+                        "Board %s: %s no longer has %s; removing", board.node, device_id, ", ".join(retired)
+                    )
+                    self.publish_state_partial(device_id, removal_patch(*retired))
+            keys[device_id] = sorted(dev.state_keys)
+            self.publish_availability(device_id, link.status == "connected")
+        for device_id in gone:
+            logger.info("Board %s no longer has %s; removing it", board.node, device_id)
+            self.unregister_device(device_id)
+        link.device_ids = ids
+        if self.store is not None and (set(link.record.devices) != ids or link.record.keys != keys):
+            try:
+                link.record = self.store.update(link.record.id, devices=sorted(ids), keys=keys)
+            except BoardError:
+                pass  # removed meanwhile
+
+    def set_available(self, link: BoardLink, available: bool) -> None:
+        for device_id in link.device_ids:
+            self.publish_availability(device_id, available)
+
+    def on_command(self, device_id: str, payload: dict) -> None:
+        with self._dev_lock:
+            found = self.devices.get(device_id)
+        if found is None:
+            self.publish_command_result(device_id, False, "unknown", "this plugin has no such device")
+            return
+        link, dev = found
+        try:
+            calls = command_calls(dev, payload)
+        except CommandError as err:
+            self.publish_command_result(device_id, False, "invalid", str(err))
+            return
+        if link.status != "connected" or link.client is None:
+            self.publish_command_result(device_id, False, "unreachable",
+                                        f"{link.record.host} isn't connected right now")  # fmt: skip
+            return
+        assert self._loop is not None
+
+        def send() -> None:
+            try:
+                link.send(calls)
+            except Exception as err:  # noqa: BLE001 - say it, don't die
+                logger.warning("Command to %s failed: %s", device_id, err)
+                self.publish_command_result(device_id, False, "failed", str(err))
+                return
+            # This plugin answers failures, so homeCore waits for an answer to
+            # every command: an action (lock, close, stop) changes nothing it
+            # can match, and would read "unconfirmed" though it worked. The
+            # native API has no acknowledgement of its own; on the board is as
+            # far as the plugin can know, and its state report follows.
+            self.publish_command_result(device_id, True)
+
+        self._loop.call_soon_threadsafe(send)
+
+    # ── notices ───────────────────────────────────────────────────────────
+
+    def refresh_notices(self) -> None:
+        notices = []
+        if self.store is not None and not self.store.all():
+            notices.append(PluginNotice.info(
+                "no_boards", "No ESPHome boards have been added yet.",
+                remedy="Add one on this page with its address and API encryption key."))  # fmt: skip
+        now = time.monotonic()
+        for link in list(self.links.values()):
+            down = link.down_since
+            if down is None or now - down < NOTICE_GRACE_SECS:
+                continue
+            if link.status in ("error", "offline", "connecting"):
+                who = link.record.name or link.record.node or link.record.host
+                notices.append(PluginNotice.warning(
+                    f"board_{link.record.id}", f"{who}: {link.error or 'not reachable'}",
+                    remedy="Fix it on this page, under the board."))  # fmt: skip
+        self.notices.set(notices)
+
+    # ── actions ───────────────────────────────────────────────────────────
+
+    def on_action(self, action: str, params: dict, ctx: StreamContext | None = None) -> dict | None:
+        if self.store is None:
+            return {"status": "error", "error": "the plugin is still starting"}
+        try:
+            if action == "boards":
+                return {"boards": [link.public() for link in list(self.links.values())],
+                        "discovery": self.store.discovery, "docs": DOCS,
+                        "builder_url": self.store.builder_url}  # fmt: skip
+            if action == "add_board":
+                self._add_board(params, ctx)
+                return None
+            if action == "update_board":
+                self._update_board(params, ctx)
+                return None
+            if action == "remove_board":
+                return self._answer(ctx, self._remove_board(str(params.get("id", ""))))
+            if action == "set_discovery":
+                self.store.set_discovery(bool(params.get("enabled")))
+                return {"discovery": self.store.discovery}
+            if action == "discover":
+                self._discover(ctx)
+                return None
+            if action == "set_builder":
+                return self._answer(ctx, self._set_builder(str(params.get("url") or "")))
+            if action == "builder_boards":
+                return self._answer(ctx, self._builder_boards())
+            if action == "add_from_builder":
+                self._add_from_builder(params, ctx)
+                return None
+        except BoardError as err:
+            if ctx is not None:
+                ctx.error(str(err))
+                return None
+            return {"status": "error", "error": str(err)}
+        return None
+
+    @staticmethod
+    def _answer(ctx: StreamContext | None, result: dict) -> dict | None:
+        """A streamed action's answer goes on its stream."""
+        if ctx is None:
+            return result
+        ctx.complete(result)
+        return None
+
+    async def _probe(self, host: str, port: int, key: str, node: str = "") -> DeviceInfo:
+        """Connect once, read the board's info and let go."""
+        client = APIClient(host, port, None, noise_psk=key, client_info=CLIENT_INFO,
+                           expected_name=node or None)  # fmt: skip
+        try:
+            async with asyncio.timeout(PROBE_SECS):
+                await client.connect(login=True, log_errors=False)
+                return await client.device_info()
+        finally:
+            try:
+                await client.disconnect()
+            except Exception as err:  # noqa: BLE001
+                logger.debug("Disconnecting %s after the probe: %s", host, err)
+
+    def _probe_sync(self, host: str, port: int, key: str, node: str = "") -> DeviceInfo:
+        try:
+            return self._submit(self._probe(host, port, key, node)).result(timeout=PROBE_SECS + 3)
+        except BoardError:
+            raise
+        except Exception as err:
+            raise BoardError(explain(err, host, port)) from err
+
+    def _add_board(self, params: dict, ctx: StreamContext) -> None:
+        assert self.store is not None
+        host, port = check_host(params.get("host", "")), check_port(params.get("port"))
+        if host.endswith(".local") and not self.store.discovery:
+            raise BoardError(
+                f"{host} needs mDNS to find, and finding boards on the network is off; "
+                "give the board's IP address (a fixed one, from your router, is best)"
+            )
+        key = check_key(params.get("key", ""))
+        name = str(params.get("name") or "").strip()
+        ctx.progress(percent=10, message=f"Connecting to {host}:{port}")
+        info = self._probe_sync(host, port, key)
+
+        node = node_of(info)
+        ctx.progress(percent=70, message=f"Found {info.friendly_name or info.name}")
+        rec = self.store.add(host, port, key, name=name, node=node)
+        self._submit(self._start_link(rec)).result(timeout=10)
+        logger.info("Added board %s at %s:%d", node, host, port)
+        self.refresh_notices()
+        ctx.complete({"board": rec.public(), "board_name": info.friendly_name or info.name})
+
+    def _set_builder(self, url: str) -> dict:
+        assert self.store is not None
+        if url.strip():
+            url = builder.check_url(url)
+            builder.list_boards(url)  # it answers, as a Device Builder
+        self.store.set_builder_url(url.strip() and url)
+        return {"builder_url": self.store.builder_url}
+
+    def _builder_boards(self) -> dict:
+        assert self.store is not None
+        url = self.store.builder_url
+        if not url:
+            return {"boards": [], "builder_url": ""}
+        known = {r.node for r in self.store.all() if r.node}
+        out = []
+        for b in builder.list_boards(url):
+            item = b.public()
+            item["added"] = b.node in known
+            out.append(item)
+        return {"boards": out, "builder_url": url}
+
+    def _add_from_builder(self, params: dict, ctx: StreamContext) -> None:
+        """Add a Device Builder board: its key and port from its YAML, its
+        address as given, else the one the Device Builder last saw it at."""
+        assert self.store is not None
+        url = self.store.builder_url
+        if not url:
+            raise BoardError("no Device Builder is set up here")
+        conf = str(params.get("configuration") or "")
+        ctx.progress(percent=5, message="Reading the board's key from the Device Builder")
+        found = {b.configuration: b for b in builder.list_boards(url)}.get(conf)
+        if found is None:
+            raise BoardError("the Device Builder has no such board")
+        got = builder.fetch_key(url, conf)
+        host = str(params.get("host") or "").strip() or found.ip or got.address or found.address
+        if not host:
+            raise BoardError("give the board's address")
+        if host.endswith(".local") and not self.store.discovery:
+            raise BoardError(
+                f"the Device Builder knows {found.name} only as {host}, which needs mDNS; "
+                "give its IP address (a fixed one, from your router, is best)"
+            )
+        self._add_board(
+            {"host": host, "port": got.port, "key": got.key, "name": params.get("name") or ""},
+            ctx,
+        )
+
+    def _update_board(self, params: dict, ctx: StreamContext) -> None:
+        assert self.store is not None
+        rec = self.store.get(str(params.get("id", "")))
+        if rec is None:
+            raise BoardError("there is no such board")
+        host = check_host(params["host"]) if params.get("host") else rec.host
+        port = check_port(params["port"]) if params.get("port") else rec.port
+        key = check_key(params["key"]) if params.get("key") else rec.key
+        name = params.get("name")
+        reconnect = (host, port, key) != (rec.host, rec.port, rec.key)
+        if reconnect:
+            ctx.progress(percent=20, message=f"Trying {host}:{port}")
+            self._probe_sync(host, port, key, rec.node)
+        rec = self.store.update(rec.id, host=host, port=port, key=key,
+                                name=None if name is None else str(name).strip())  # fmt: skip
+
+        async def restart() -> None:
+            old = self.links.get(rec.id)
+            if reconnect or old is None:
+                if old is not None:
+                    await old.stop()
+                await self._start_link(rec)
+                return
+            old.record = rec
+            if old.info is not None and old.board is not None:
+                # A new name: the same devices, renamed, from what the board
+                # reported last (it needn't be connected).
+                old.board = build_board(old.info, old.entities, title=rec.name or None)
+                self.declare(old)
+
+        self._submit(restart()).result(timeout=20)
+        self.refresh_notices()
+        ctx.complete({"board": rec.public()})
+
+    def _remove_board(self, board_id: str) -> dict:
+        assert self.store is not None
+        rec = self.store.remove(board_id)
+        link = self.links.pop(board_id, None)
+        if link is not None:
+            try:
+                self._submit(link.stop()).result(timeout=10)
+            except Exception as err:  # noqa: BLE001  # its devices go all the same
+                logger.warning("Stopping board %s: %s", rec.node or rec.id, str(err) or type(err).__name__)
+            with self._dev_lock:
+                for device_id in link.device_ids:
+                    self.devices.pop(device_id, None)
+            for device_id in link.device_ids:
+                self.unregister_device(device_id)
+        logger.info("Removed board %s at %s", rec.node or rec.id, rec.host)
+        self.refresh_notices()
+        return {"removed": rec.id, "devices": len(link.device_ids) if link else 0}
+
+    def _discover(self, ctx: StreamContext) -> None:
+        assert self.store is not None
+        if not self.store.discovery:
+            ctx.error("Finding boards on the network is off. Turn it on first.")
+            return
+        ctx.progress(percent=5, message="Listening for ESPHome boards")
+        found = self._submit(self._browse(DISCOVER_SECS)).result(timeout=DISCOVER_SECS + 10)
+        known_nodes = {r.node for r in self.store.all()}
+        known_hosts = {r.host for r in self.store.all()}
+        for item in found:
+            item["added"] = item["node"] in known_nodes or item["host"] in known_hosts
+            ctx.item_add(item)
+        ctx.complete({"found": len(found)})
+
+    async def _browse(self, secs: float) -> list[dict]:
+        from homecore_plugin_sdk import local_id
+        from zeroconf import ServiceStateChange
+        from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
+
+        names: set[str] = set()
+
+        def seen(zeroconf: Any, service_type: str, name: str, state_change: Any) -> None:
+            if state_change is not ServiceStateChange.Removed:
+                names.add(name)
+
+        azc = AsyncZeroconf()
+        try:
+            browser = AsyncServiceBrowser(azc.zeroconf, [SERVICE], handlers=[seen])
+            await asyncio.sleep(secs)
+            await browser.async_cancel()
+            out = []
+            for name in sorted(names):
+                info = AsyncServiceInfo(SERVICE, name)
+                if not await info.async_request(azc.zeroconf, 3000):
+                    continue
+                addrs = info.parsed_addresses()
+                node = name.removesuffix("." + SERVICE)
+                props = {k.decode(): (v or b"").decode(errors="replace")
+                         for k, v in (info.properties or {}).items()}  # fmt: skip
+                out.append({
+                    "node": local_id(node) or node,
+                    "name": props.get("friendly_name") or node,
+                    "host": addrs[0] if addrs else (info.server or "").rstrip("."),
+                    "port": info.port or 6053,
+                    "version": props.get("version"),
+                    "encrypted": "api_encryption" in props,
+                })  # fmt: skip
+            return out
+        finally:
+            await azc.async_close()
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)-8s %(name)s — %(message)s")  # fmt: skip
+    plugin = EspHomePlugin.from_config()
+    try:
+        plugin.settings = settings.read(plugin.read_own_config())
+    except ValueError as err:
+        # Exit non-zero: homeCore shows the plugin failed, and the log says why.
+        logger.error("The config file has a wrong setting: %s", err)
+        sys.exit(1)
+    plugin.run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,60 @@
+<!doctype html>
+<!--
+  The plugin's page with a fake host, for checks in a real browser. Its refresh
+  runs every 100 ms here instead of 8 s. Run it headless with
+  claude-notes/tools/cdp.mjs (go to this file's file:// URL, then eval
+  `window.check.builderAddressSurvivesRefresh()`; a step that throws fails).
+-->
+<meta charset="utf-8" />
+<title>hc-esphome page</title>
+<body></body>
+<script>
+	const realSetInterval = window.setInterval;
+	let ticks = 0;
+	window.setInterval = (f, ms) =>
+		realSetInterval(() => {
+			ticks++;
+			f();
+		}, Math.min(ms, 100));
+</script>
+<script src="../../ui/index.js"></script>
+<script>
+	const calls = [];
+	const host = {
+		api: 1,
+		pluginId: 'plugin.esphome',
+		me: { isAdmin: true },
+		query: async (id) => {
+			calls.push(['query', id]);
+			return { ok: true, data: { boards: [], discovery: false, builder_url: '', docs: '' } };
+		},
+		action: async (id, params) => {
+			calls.push(['action', id, params]);
+			return { ok: true, data: {} };
+		},
+		ui: { confirm: async () => true }
+	};
+	const page = document.createElement('hc-esphome-page');
+	document.body.append(page);
+	page.host = host;
+	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+	window.check = {
+		/** Typing the Device Builder's address isn't undone by the page's refresh. */
+		async builderAddressSurvivesRefresh() {
+			await sleep(300);
+			const input = page.shadowRoot.querySelector('[name=builder]');
+			input.focus();
+			input.value = 'http://10.0.0.9:6052';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			const before = ticks;
+			await sleep(600);
+			if (ticks === before) throw new Error("the page's refresh timer did not run during the check");
+			const now = page.shadowRoot.querySelector('[name=builder]');
+			if (now?.value !== 'http://10.0.0.9:6052')
+				throw new Error(`the refresh wiped the address being typed: ${JSON.stringify(now?.value)}`);
+			if (page.shadowRoot.activeElement !== now) throw new Error('the refresh took the focus from the address');
+			return 'kept';
+		}
+	};
+</script>
