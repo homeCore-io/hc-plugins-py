@@ -275,6 +275,9 @@ class BoardLink:
         self.info: DeviceInfo | None = None
         #: The entities it reported when it last connected.
         self.entities: list = []
+        #: homeCore device id → the latest values the board reported for it,
+        #: for the whole state said when its devices are (said again).
+        self.values: dict[str, dict] = {}
         self.status = "connecting"
         self.error = ""
         #: When it was last seen to go away (or started trying), for the
@@ -389,7 +392,15 @@ class BoardLink:
             return
         dev = route[0]
         device_id = self.plugin.device_id(dev.local)
-        self.plugin.publish_state_partial(device_id, values)
+        known = self.values.setdefault(device_id, {})
+        known.update(values)
+        if any(v is None for v in values.values()):
+            # A partial is a merge patch: null there deletes the key in
+            # homeCore. A value the board can't read now stays, as null, by
+            # saying the whole state instead.
+            self.plugin.publish_state(device_id, {k: known.get(k) for k in dev.state_keys})
+        else:
+            self.plugin.publish_state_partial(device_id, values)
         if route[1] == "event":
             self.plugin.publish_event("esphome_event", {
                 "device_id": device_id,
@@ -494,6 +505,12 @@ class EspHomePlugin(PluginBase):
             device_id = self.device_id(dev.local)
             self.register_device_full(device_id, dev.name, device_type=dev.device_type)
             self.register_device_schema(device_id, dev.schema())
+            # The whole state once, then partials as the board reports: a value
+            # it hasn't reported yet (an empty text, an event not yet fired) is
+            # null, not missing. From what it last said, so saying the devices
+            # again after a broker reconnect keeps their values.
+            known = dict(link.values.get(device_id, {}))
+            self.publish_state(device_id, {k: known.get(k) for k in dev.state_keys})
             self.publish_availability(device_id, link.status == "connected")
         for device_id in gone:
             logger.info("Board %s no longer has %s; removing it", board.node, device_id)
@@ -533,6 +550,13 @@ class EspHomePlugin(PluginBase):
             except Exception as err:  # noqa: BLE001 - say it, don't die
                 logger.warning("Command to %s failed: %s", device_id, err)
                 self.publish_command_result(device_id, False, "failed", str(err))
+                return
+            # This plugin answers failures, so homeCore waits for an answer to
+            # every command: an action (lock, close, stop) changes nothing it
+            # can match, and would read "unconfirmed" though it worked. The
+            # native API has no acknowledgement of its own; on the board is as
+            # far as the plugin can know, and its state report follows.
+            self.publish_command_result(device_id, True)
 
         self._loop.call_soon_threadsafe(send)
 

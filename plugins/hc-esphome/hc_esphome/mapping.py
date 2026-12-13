@@ -217,6 +217,10 @@ class Call:
     kwargs: dict[str, Any]
 
 
+#: Attributes a device takes in a command and never reports.
+COMMAND_ONLY = frozenset({"transition_ms"})
+
+
 @dataclass
 class Device:
     """One homeCore device made from a board, or from one entity on it."""
@@ -234,6 +238,11 @@ class Device:
     attr_entities: dict[str, tuple[str, EntityInfo]] = field(default_factory=dict)
     #: On the board device: action id → the button behind it.
     buttons: dict[str, ButtonInfo] = field(default_factory=dict)
+
+    @property
+    def state_keys(self) -> list[str]:
+        """The attributes its state carries: every one but :data:`COMMAND_ONLY`."""
+        return [k for k in self.attributes if k not in COMMAND_ONLY]
 
     def schema(self) -> dict:
         out: dict[str, Any] = {"attributes": self.attributes}

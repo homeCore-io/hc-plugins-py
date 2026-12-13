@@ -14,6 +14,7 @@ from aioesphomeapi import (
     LightColorCapability,
     LightInfo,
     SensorInfo,
+    SensorState,
     SubDeviceInfo,
     SwitchInfo,
     SwitchState,
@@ -347,6 +348,9 @@ def test_entities_sharing_a_key_keep_their_own_states_and_commands(make_plugin):
         ("switch_command", {"key": 10, "device_id": 11, "state": True}),
         ("switch_command", {"key": 7, "state": False}),
     ]
+    # Every command sent is answered, so homeCore can confirm an action too.
+    answers = {f"esphome.{local}": json.loads(m) for local, m in p.published("cmd/result")}
+    assert answers == {by_entity[("switch", 11)]: {"ok": True}, by_entity[("switch", 0)]: {"ok": True}}
 
 
 def test_an_unreachable_board_gets_a_notice_only_after_the_grace_period(make_plugin):
@@ -375,3 +379,55 @@ def test_a_board_that_stops_answering_is_not_blamed_on_its_address():
     text = explain(OSError(113, "[Errno 113] No route to host"), "10.0.10.95", 6053)
     assert "powered" in text and "Wi-Fi" in text and "10.0.10.95" in text
     assert "powered" in explain(TimeoutError(), "10.0.10.95", 6053)
+
+
+def test_each_device_gets_a_whole_state_with_null_for_what_the_board_has_not_said(make_plugin):
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    connect(p, rec, client)
+    whole = {local: json.loads(m) for local, m in p.published("state")}
+    assert set(whole) == {"atom-a", "atom-a_light_led", "atom-a_switch_relay"}
+    assert whole["atom-a_switch_relay"] == {"on": None}
+    # Every reported attribute is there; a command-only one is not.
+    light = whole["atom-a_light_led"]
+    assert light and set(light.values()) == {None} and "transition_ms" not in light
+
+
+def test_a_broker_reconnect_keeps_the_values_the_board_reported(make_plugin):
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    link = connect(p, rec, client)
+    relay = next(e for e in client.entities if getattr(e, "object_id", "") == "relay")
+
+    async def report():
+        client.on_state(SwitchState(key=relay.key, state=True))
+
+    p._submit(report()).result(timeout=5)
+    assert link.values["esphome.atom-a_switch_relay"] == {"on": True}
+    p.sent.clear()
+    p._started = True
+    p.on_connect()
+    whole = {local: json.loads(m) for local, m in p.published("state")}
+    assert whole["atom-a_switch_relay"] == {"on": True}
+
+
+def test_a_value_the_board_cannot_read_stays_as_null(make_plugin):
+    # homeCore's partial is a merge patch: null there would delete the key.
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    connect(p, rec, client)
+
+    async def report(state):
+        client.on_state(state)
+
+    p.sent.clear()
+    p._submit(report(SensorState(key=5, state=-40.0))).result(timeout=5)
+    assert [json.loads(m) for _, m in p.published("state/partial")] == [{"wifi_signal": -40.0}]
+    p.sent.clear()
+    p._submit(report(SensorState(key=5, state=0.0, missing_state=True))).result(timeout=5)
+    assert p.published("state/partial") == []
+    whole = json.loads(dict(p.published("state"))["atom-a"])
+    assert "wifi_signal" in whole and whole["wifi_signal"] is None
