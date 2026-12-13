@@ -18,7 +18,7 @@ dependencies = [
     "aioesphomeapi>=46.34,<47",
     # Not on any index: uv takes it from the tagged repo; the runtime artifact
     # build bakes it in from a pinned checkout.
-    "homecore-plugin-sdk>=0.5.12",
+    "homecore-plugin-sdk>=0.5.13",
 ]
 
 [project.optional-dependencies]
@@ -33,7 +33,7 @@ packages = ["hc_esphome"]
 "ui" = "hc_esphome/ui"
 
 [tool.uv.sources]
-homecore-plugin-sdk = { git = "https://github.com/homeCore-io/hc-plugin-sdk-py", tag = "v0.5.12" }
+homecore-plugin-sdk = { git = "https://github.com/homeCore-io/hc-plugin-sdk-py", tag = "v0.5.13" }
 
 # Read by hc-scripts/build-python-artifact.sh: what the runtime plugin is.
 [tool.homecore]
@@ -42,6 +42,9 @@ id = "plugin.esphome"
 name = "ESPHome"
 entrypoint = "hc_esphome.plugin"
 category = "Devices"
+# One copy serves any number of boards, and every copy would share its
+# boards.json (data_dir_for): homeCore installs no second copy.
+single_instance = true
 
 [tool.ruff]
 line-length = 110
