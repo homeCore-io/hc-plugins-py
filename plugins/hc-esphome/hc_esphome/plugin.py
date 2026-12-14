@@ -462,10 +462,10 @@ class EspHomePlugin(PluginBase):
         threading.Thread(target=self._loop.run_forever, name="esphome", daemon=True).start()
         for rec in self.store.all():
             self._submit(self._start_link(rec)).add_done_callback(self._started_link)
-        if not self.store.all():
-            # No boards to wait for: say so now, over an "offline" kept from
-            # the last stop.
-            self.publish_plugin_status("active")
+        # Running, whatever the boards are doing (an unplugged one is the
+        # board's notice, not the plugin's status); over an "offline" kept
+        # from the last stop.
+        self.publish_plugin_status("active")
         self.refresh_notices()
         # The first notices wait out the grace period; look again after it.
         self._loop.call_soon_threadsafe(self._loop.call_later, NOTICE_GRACE_SECS + 1, self.refresh_notices)
@@ -475,7 +475,6 @@ class EspHomePlugin(PluginBase):
         if err is not None:
             logger.error("Starting a board's connection failed: %s", str(err) or type(err).__name__,
                          exc_info=err)  # fmt: skip
-        self.publish_plugin_status("active")
 
     def on_stop(self) -> None:
         if self._loop is None:
@@ -595,7 +594,11 @@ class EspHomePlugin(PluginBase):
 
     def refresh_notices(self) -> None:
         notices = []
-        if self.store is not None and not self.store.all():
+        if self.store is not None and self.store.unreadable and not self.store.all():
+            notices.append(PluginNotice.warning(
+                "boards_unreadable", "The saved board list couldn't be read, so no boards are connected.",
+                remedy=f"It was kept as {self.store.unreadable}. Add the boards again on this page."))  # fmt: skip
+        elif self.store is not None and not self.store.all():
             notices.append(PluginNotice.info(
                 "no_boards", "No ESPHome boards have been added yet.",
                 remedy="Add one on this page with its address and API encryption key."))  # fmt: skip
@@ -683,11 +686,7 @@ class EspHomePlugin(PluginBase):
     def _add_board(self, params: dict, ctx: StreamContext) -> None:
         assert self.store is not None
         host, port = check_host(params.get("host", "")), check_port(params.get("port"))
-        if host.endswith(".local") and not self.store.discovery:
-            raise BoardError(
-                f"{host} needs mDNS to find, and finding boards on the network is off; "
-                "give the board's IP address (a fixed one, from your router, is best)"
-            )
+        self._check_findable(host)
         key = check_key(params.get("key", ""))
         name = str(params.get("name") or "").strip()
         ctx.progress(percent=10, message=f"Connecting to {host}:{port}")
@@ -700,6 +699,15 @@ class EspHomePlugin(PluginBase):
         logger.info("Added board %s at %s:%d", node, host, port)
         self.refresh_notices()
         ctx.complete({"board": rec.public(), "board_name": info.friendly_name or info.name})
+
+    def _check_findable(self, host: str) -> None:
+        """A ``.local`` name needs mDNS, which is off unless an admin turned it on."""
+        assert self.store is not None
+        if host.endswith(".local") and not self.store.discovery:
+            raise BoardError(
+                f"{host} needs mDNS to find, and finding boards on the network is off; "
+                "give the board's IP address (a fixed one, from your router, is best)"
+            )
 
     def _set_builder(self, params: dict) -> dict:
         assert self.store is not None
@@ -768,11 +776,7 @@ class EspHomePlugin(PluginBase):
         key = check_key(params["key"]) if params.get("key") else rec.key
         name = params.get("name")
         if (host, port) != (rec.host, rec.port):
-            if host.endswith(".local") and not self.store.discovery:
-                raise BoardError(
-                    f"{host} needs mDNS to find, and finding boards on the network is off; "
-                    "give the board's IP address (a fixed one, from your router, is best)"
-                )
+            self._check_findable(host)
             other = next(
                 (b for b in self.store.all() if b.id != rec.id and (b.host, b.port) == (host, port)), None
             )
@@ -792,7 +796,14 @@ class EspHomePlugin(PluginBase):
             if reconnect or old is None:
                 if old is not None:
                     await old.stop()
-                await self._start_link(rec)
+                new = await self._start_link(rec)
+                # Until it connects, its devices' commands are answered by
+                # the new connection ("isn't connected right now"), not sent
+                # to the one just closed.
+                with self._dev_lock:
+                    for device_id, (link, dev) in list(self.devices.items()):
+                        if link is old:
+                            self.devices[device_id] = (new, dev)
                 return
             old.record = rec
             if old.info is not None and old.board is not None:

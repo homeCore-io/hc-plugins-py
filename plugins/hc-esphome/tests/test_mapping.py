@@ -334,3 +334,11 @@ def test_a_text_pattern_python_cannot_read_is_left_to_the_board():
     b = build_board(INFO, [t])
     calls = command_calls(b.board, {"code": "1234"})
     assert calls[0].kwargs["state"] == "1234"
+
+
+def test_on_or_off_in_a_command_wins_over_a_brightness_with_it():
+    light = build_board(INFO, entities()).devices[0]
+    [c] = command_calls(light, {"on": False, "brightness_pct": 50})
+    assert c.kwargs == {"key": 1, "state": False, "brightness": 0.5}
+    [c] = command_calls(light, {"on": True, "brightness_pct": 0})
+    assert c.kwargs == {"key": 1, "state": True}

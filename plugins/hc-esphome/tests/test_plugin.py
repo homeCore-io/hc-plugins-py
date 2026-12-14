@@ -527,3 +527,23 @@ def test_a_board_cannot_be_moved_onto_another_boards_address(make_plugin):
     with pytest.raises(BoardError, match="mDNS"):
         p._update_board({"id": a.id, "host": "atom-a.local"}, Ctx())
     assert p.store.get(a.id).host == "10.0.0.5"
+
+
+def test_a_command_after_an_address_change_waits_for_the_new_connection(make_plugin, monkeypatch):
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    old_client = FakeClient()
+    connect(p, rec, old_client)
+
+    async def no_network(self):
+        pass
+
+    monkeypatch.setattr(BoardLink, "start", no_network)
+    monkeypatch.setattr(p, "_probe_sync", lambda *a: INFO)
+    p._update_board({"id": rec.id, "host": "10.0.0.9"}, Ctx())
+    p.sent.clear()
+    p.on_command("esphome.atom-a_switch_relay", {"on": True})
+    settle(p)
+    [(_, said)] = p.published("cmd/result")
+    assert json.loads(said)["code"] == "unreachable" and "10.0.0.9" in json.loads(said)["message"]
+    assert old_client.sent == []

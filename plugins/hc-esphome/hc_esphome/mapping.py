@@ -716,11 +716,11 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
             kw["state"] = bool(wanted["on"])
         if "brightness_pct" in wanted:
             pct = _clamp(wanted["brightness_pct"], 0, 100)
-            if pct == 0:
-                kw["state"] = False
-            else:
-                kw["state"] = True
+            if pct > 0:
                 kw["brightness"] = pct / 100
+            # 0 % is off and more is on, unless the command says on or off
+            # itself: on: false with a brightness sets it for next time.
+            kw.setdefault("state", pct > 0)
         if "color_rgb" in wanted:
             c = wanted["color_rgb"] or {}
             try:
@@ -755,12 +755,10 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
             kw["state"] = bool(wanted["on"])
         if "speed_pct" in wanted:
             pct = _clamp(wanted["speed_pct"], 0, 100)
-            if pct == 0:
-                kw["state"] = False
-            else:
+            if pct > 0:
                 count = e.supported_speed_count or 1
-                kw["state"] = True
                 kw["speed_level"] = max(1, round(pct * count / 100))
+            kw.setdefault("state", pct > 0)
         if "oscillating" in wanted:
             kw["oscillating"] = bool(wanted["oscillating"])
         if "preset" in wanted:

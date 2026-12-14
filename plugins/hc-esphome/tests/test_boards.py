@@ -48,3 +48,15 @@ def test_the_data_folder_survives_upgrades_on_a_runtime(tmp_path, monkeypatch):
         tmp_path / "plugins" / "plugin.esphome-2" / "data"
     )
     assert data_dir_for(str(tmp_path / "x" / "config.toml")).endswith("esphome-data")
+
+
+def test_an_unreadable_board_list_is_kept_aside_not_saved_over(tmp_path):
+    path = tmp_path / "boards.json"
+    path.write_text('{"boards": [{"id": "ab12cd34", "host": "10.0.0.5", "key"')
+    store = BoardStore(str(path))
+    assert store.all() == [] and store.unreadable
+    assert not path.exists()
+    with open(store.unreadable) as f:
+        assert f.read().startswith('{"boards"')
+    store.add("10.0.0.6", 6053, KEY)
+    assert json.loads(path.read_text())["boards"][0]["host"] == "10.0.0.6"
