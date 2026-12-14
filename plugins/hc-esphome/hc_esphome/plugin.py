@@ -23,6 +23,7 @@ announcements. Boards added by address never use mDNS.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import sys
@@ -37,6 +38,7 @@ from aioesphomeapi import (
     BadNameAPIError,
     DeviceInfo,
     EncryptionPlaintextAPIError,
+    HomeassistantServiceCall,
     InvalidAuthAPIError,
     InvalidEncryptionKeyAPIError,
     ReconnectLogic,
@@ -52,8 +54,9 @@ from homecore_plugin_sdk import (
     removal_patch,
     ui,
 )
+from homecore_plugin_sdk.device_id import split
 
-from . import __version__, builder, settings
+from . import __version__, bridge, builder, settings
 from .boards import (
     BoardError,
     BoardRecord,
@@ -84,6 +87,10 @@ DISCOVER_SECS = 5.0
 #: for the plugin starting up, a reboot or a firmware update (OTA) to finish
 #: without crying wolf. The page shows the board's state at once regardless.
 NOTICE_GRACE_SECS = 90.0
+#: How long the boards wait at start for homeCore's time zone, which a board
+#: is given when it connects. It comes retained, just after the plugin's
+#: connect; a homeCore too old to say it costs this much.
+TIME_ZONE_WAIT_SECS = 2.0
 SERVICE = "_esphomelib._tcp.local."
 DOCS = "https://homecore.io/docs/plugins/esphome"
 
@@ -131,6 +138,9 @@ def capabilities() -> Capabilities:
                         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
                         "key": {"type": "string"},
                         "name": {"type": "string", "maxLength": 64},
+                        # May its YAML's homeassistant.action control
+                        # homeCore devices? Off until an admin says so.
+                        "allow_actions": {"type": "boolean"},
                     },
                     "required": ["id"],
                 },
@@ -219,6 +229,9 @@ def capabilities() -> Capabilities:
         ],
         config_schema=settings.CONFIG_SCHEMA,
         config_descriptor=settings.CONFIG_DESCRIPTOR,
+        # Reading devices for a board's homeassistant sensors, and commanding
+        # them for a board allowed to (homeassistant.action).
+        api_scopes=["devices:read", "devices:command"],
     )
 
 
@@ -295,6 +308,16 @@ class BoardLink:
         #: notice's grace period; None while connected.
         self.down_since: float | None = time.monotonic()
         self.device_ids: set[str] = set(record.devices)
+        #: The actions its YAML defines (``api: actions:``).
+        self.services: list = []
+        #: What its homeassistant sensors follow: (homeCore device id,
+        #: attribute or None), as the board asked; and what each was last sent.
+        self.wants: set[tuple[str, str | None]] = set()
+        self.sent: dict[tuple[str, str | None], str] = {}
+        #: The last homeassistant.action it asked for and may not run.
+        self.refused = ""
+        #: The time zone its connection gives the board.
+        self.time_zone: str | None = None
 
     def public(self) -> dict:
         out = self.record.public()
@@ -303,13 +326,17 @@ class BoardLink:
                    esphome_version=self.info.esphome_version if self.info else None,
                    model=self.info.model if self.info else None,
                    devices=len(self.device_ids),
-                   skipped=self.board.skipped if self.board else [])  # fmt: skip
+                   skipped=self.board.skipped if self.board else [],
+                   reads=sorted(f"{d} {a}" if a else d for d, a in self.wants),
+                   refused=self.refused or None)  # fmt: skip
         return out
 
     async def start(self) -> None:
         r = self.record
+        self.time_zone = self.plugin.time_zone
         self.client = APIClient(r.host, r.port, None, noise_psk=r.key, client_info=CLIENT_INFO,
-                                expected_name=r.node or None, keepalive=float(self.plugin.settings.keepalive_secs))  # fmt: skip
+                                expected_name=r.node or None, keepalive=float(self.plugin.settings.keepalive_secs),
+                                timezone=self.plugin.time_zone)  # fmt: skip
         self.logic = ReconnectLogic(
             client=self.client,
             on_connect=self._on_connect,
@@ -349,11 +376,11 @@ class BoardLink:
 
     async def _connected(self) -> None:
         assert self.client is not None
-        info, entities, _services = await self.client.device_info_and_list_entities()
-        board = build_board(info, entities, title=self.record.name or None)
+        info, entities, services = await self.client.device_info_and_list_entities()
+        board = build_board(info, entities, title=self.record.name or None, services=services)
         if not self.record.node:
             self.record = self.plugin.store.update(self.record.id, node=board.node)
-        self.info, self.board, self.entities = info, board, entities
+        self.info, self.board, self.entities, self.services = info, board, entities, services
         self.status, self.error = "connected", ""
         self.down_since = None
         logger.info("Board %s connected at %s (ESPHome %s, %d entities)",
@@ -361,7 +388,14 @@ class BoardLink:
         if board.skipped:
             logger.info("Board %s: not shown in homeCore yet: %s", board.node, ", ".join(board.skipped))
         self.plugin.declare(self)
-        self.client.subscribe_states(self._on_state)
+        # Its states, and what it asks of its home system: events and
+        # actions, and the values its homeassistant sensors follow.
+        self.client.subscribe_home_assistant_states_and_services(
+            on_state=self._on_state,
+            on_service_call=self._on_service_call,
+            on_state_sub=self._on_state_sub,
+            on_state_request=self._on_state_request,
+        )
         self.plugin.refresh_notices()
 
     def _went_away(self) -> None:
@@ -371,8 +405,15 @@ class BoardLink:
             # then even if nothing else happens meanwhile.
             asyncio.get_running_loop().call_later(NOTICE_GRACE_SECS + 1, self.plugin.refresh_notices)
 
+    def _forget_asks(self) -> None:
+        """A new session asks again for what it follows."""
+        self.wants.clear()
+        self.sent.clear()
+        self.plugin.unfollow_unwanted()
+
     async def _on_disconnect(self, expected: bool) -> None:
         self.status = "offline"
+        self._forget_asks()
         self._went_away()
         if not expected:
             logger.warning("Board %s at %s dropped off", self.record.node or self.record.id, self.record.host)
@@ -414,11 +455,87 @@ class BoardLink:
                 "board": board.node,
             })  # fmt: skip
 
-    def send(self, calls: list) -> None:
-        """Make calls on the board's client; in the event loop."""
+    async def send(self, calls: list) -> str | None:
+        """Make calls on the board's client; in the event loop. What the board
+        said went wrong, for an action of its own that reports it; else None."""
         assert self.client is not None
         for c in calls:
-            getattr(self.client, c.method)(**c.kwargs)
+            out = getattr(self.client, c.method)(**c.kwargs)
+            if asyncio.iscoroutine(out):
+                answer = await out
+                if answer is not None and not answer.success:
+                    return answer.error_message or "the board says it failed"
+        return None
+
+    # ── what it asks of homeCore ───────────────────────────────────────────
+
+    def _on_service_call(self, call: HomeassistantServiceCall) -> None:
+        board = self.board
+        if board is None:
+            return
+        data = bridge.merged_data(call.data, call.data_template, call.variables)
+        if call.is_event:
+            self.plugin.publish_event(bridge.BOARD_EVENT, {
+                "board": board.node,
+                "device_id": self.plugin.device_id(board.board.local),
+                "event": call.service,
+                "data": {k: bridge.as_value(v) for k, v in data.items()},
+            })  # fmt: skip
+            return
+        if not self.record.allow_actions:
+            self.refused = call.service
+            logger.warning("Board %s asked for %s, but may not control homeCore devices; allow it on the "
+                           "plugin's page", board.node, call.service)  # fmt: skip
+            self._answer(call, "this board may not control homeCore devices")
+            self.plugin.refresh_notices()
+            return
+        asyncio.get_running_loop().create_task(self._run_action(call, data))
+
+    async def _run_action(self, call: HomeassistantServiceCall, data: dict) -> None:
+        node = self.board.node if self.board else self.record.id
+        try:
+            commands = bridge.commands_for(call.service, data)
+            await asyncio.get_running_loop().run_in_executor(None, self.plugin.run_commands, commands)
+        except bridge.AskError as err:
+            logger.warning("Board %s asked for %s: %s", node, call.service, err)
+            self._answer(call, str(err))
+            return
+        logger.info("Board %s ran %s on %s", node, call.service, ", ".join(c.device_id for c in commands))
+        self._answer(call, None)
+
+    def _answer(self, call: HomeassistantServiceCall, error: str | None) -> None:
+        """Tell a board that waits for it (call_id set) how its action went."""
+        if call.call_id and self.client is not None:
+            try:
+                self.client.send_homeassistant_action_response(call.call_id, error is None, error or "")
+            except Exception as err:  # noqa: BLE001  # gone meanwhile
+                logger.debug("Answering %s: %s", self.record.host, err)
+
+    def _on_state_sub(self, entity_id: str, attribute: str | None) -> None:
+        self.wants.add((entity_id, attribute or None))
+        self.plugin.follow(self, entity_id, attribute or None)
+
+    def _on_state_request(self, entity_id: str, attribute: str | None) -> None:
+        self.plugin.follow(self, entity_id, attribute or None, once=True)
+
+    def push(
+        self, device_id: str, attributes: dict | None, once: tuple[str, str | None] | None = None
+    ) -> None:
+        """Send the board what it follows of *device_id* that changed; in the
+        event loop. *attributes* None: homeCore has no such device."""
+        if self.client is None or self.status != "connected":
+            return
+        asks = [once] if once else [w for w in self.wants if w[0] == device_id]
+        for ask in asks:
+            text = bridge.as_text(None if attributes is None else bridge.pick(attributes, ask[1]))
+            if not once and self.sent.get(ask) == text:
+                continue
+            self.sent[ask] = text
+            try:
+                self.client.send_home_assistant_state(device_id, ask[1], text)
+            except Exception as err:  # noqa: BLE001  # gone meanwhile; it asks again
+                logger.debug("Sending %s to %s: %s", device_id, self.record.host, err)
+                return
 
 
 class EspHomePlugin(PluginBase):
@@ -434,15 +551,28 @@ class EspHomePlugin(PluginBase):
         self._dev_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started = False
+        self._time_zone_heard: asyncio.Event = asyncio.Event()
+        #: What boards' homeassistant sensors follow: homeCore device id →
+        #: its attributes as last heard (once known); and the ids followed.
+        self._followed: dict[str, dict] = {}
+        self._following: set[str] = set()
+        self._follow_lock = threading.Lock()
 
     # ── life ──────────────────────────────────────────────────────────────
 
     def on_connect(self) -> None:
         if self._started:
-            # A reconnect to the broker: say the boards' devices again.
-            for link in list(self.links.values()):
-                if link.board is not None:
-                    self.declare(link)
+            # A reconnect to the broker: say the boards' devices again, on the
+            # boards' own thread, where a board reconnecting declares them
+            # too (both change the link's device list and the store).
+            assert self._loop is not None
+
+            def again() -> None:
+                for link in list(self.links.values()):
+                    if link.board is not None:
+                        self.declare(link)
+
+            self._loop.call_soon_threadsafe(again)
             return
         self._started = True
         data = data_dir_for(self._bootstrap_config_path, self.PLUGIN_ID)
@@ -453,18 +583,49 @@ class EspHomePlugin(PluginBase):
         self.enable_management(version=__version__, capabilities=capabilities())
         self._loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop.run_forever, name="esphome", daemon=True).start()
-        for rec in self.store.all():
-            self._submit(self._start_link(rec)).add_done_callback(self._started_link)
+        self._time_zone_heard = asyncio.Event()
+        self._submit(self._start_links(self.store.all()))
+        # Running, whatever the boards are doing (an unplugged one is the
+        # board's notice, not the plugin's status); over an "offline" kept
+        # from the last stop.
+        self.publish_plugin_status("active")
         self.refresh_notices()
         # The first notices wait out the grace period; look again after it.
         self._loop.call_soon_threadsafe(self._loop.call_later, NOTICE_GRACE_SECS + 1, self.refresh_notices)
 
-    def _started_link(self, fut: Future) -> None:
-        err = fut.exception()
-        if err is not None:
-            logger.error("Starting a board's connection failed: %s", str(err) or type(err).__name__,
-                         exc_info=err)  # fmt: skip
-        self.publish_plugin_status("active")
+    async def _start_links(self, recs: list[BoardRecord]) -> None:
+        """Connect the boards, once homeCore's time zone is known: a board
+        that keeps time (time: platform: homeassistant) is given the zone
+        when it connects."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(TIME_ZONE_WAIT_SECS):
+                await self._time_zone_heard.wait()
+        for rec in recs:
+            try:
+                await self._start_link(rec)
+            except Exception:
+                logger.exception("Starting board %s's connection failed", rec.node or rec.id)
+
+    def on_time_zone(self, name: str) -> None:
+        loop = self._loop
+        if loop is None:
+            return
+        if not self._time_zone_heard.is_set():
+            loop.call_soon_threadsafe(self._time_zone_heard.set)
+            if not self.links:
+                return  # the boards start with it
+        # The zone changed, or came after the boards started: a board takes
+        # it when it connects, so they connect again.
+        logger.info("Time zone %s: reconnecting the boards to give it to them", name)
+        self._submit(self._restart_links())
+
+    async def _restart_links(self) -> None:
+        for board_id, old in list(self.links.items()):
+            if old.time_zone == self.time_zone:
+                continue
+            await old.stop()
+            if self.links.get(board_id) is old:
+                await self._start_link(old.record)
 
     def on_stop(self) -> None:
         if self._loop is None:
@@ -564,12 +725,15 @@ class EspHomePlugin(PluginBase):
             return
         assert self._loop is not None
 
-        def send() -> None:
+        async def send() -> None:
             try:
-                link.send(calls)
+                refused = await link.send(calls)
             except Exception as err:  # noqa: BLE001 - say it, don't die
                 logger.warning("Command to %s failed: %s", device_id, err)
-                self.publish_command_result(device_id, False, "failed", str(err))
+                self.publish_command_result(device_id, False, "failed", str(err) or type(err).__name__)
+                return
+            if refused:
+                self.publish_command_result(device_id, False, "failed", refused)
                 return
             # This plugin answers failures, so homeCore waits for an answer to
             # every command: an action (lock, close, stop) changes nothing it
@@ -578,18 +742,146 @@ class EspHomePlugin(PluginBase):
             # far as the plugin can know, and its state report follows.
             self.publish_command_result(device_id, True)
 
-        self._loop.call_soon_threadsafe(send)
+        self._submit(send())
+
+    # ── what boards ask of homeCore ───────────────────────────────────────
+
+    def _home(self) -> bridge.HomeApi:
+        access = self.api_access
+        if access is None:
+            raise bridge.AskError(
+                "homeCore hasn't given the plugin access to its devices (homeCore 0.3.7 or newer)"
+            )
+        return bridge.HomeApi(access.url, access.key)
+
+    def run_commands(self, commands: list[bridge.Command]) -> None:
+        """Carry out what a board's homeassistant.action asked for; blocking."""
+        api = self._home()
+        for c in commands:
+            payload = c.payload
+            if c.toggle:
+                attrs = api.attributes(c.device_id)
+                if not isinstance(attrs.get("on"), bool):
+                    raise bridge.AskError(f"{c.device_id} has no on to toggle")
+                payload = {"on": not attrs["on"]}
+            api.command(c.device_id, payload)
+
+    def follow(self, link: BoardLink, device_id: str, attribute: str | None, once: bool = False) -> None:
+        """A board's homeassistant sensor asks for a device's value: send what
+        homeCore has, and (unless *once*) every change after; in the event loop."""
+        ask = (device_id, attribute)
+        if split(device_id) is None:
+            logger.warning("Board %s asks for %s, which isn't a homeCore device id (such as hue.kitchen)",
+                           link.record.node or link.record.id, device_id)  # fmt: skip
+            link.push(device_id, None, once=ask)
+            return
+        with self._follow_lock:
+            known = self._followed.get(device_id)
+            new = not once and device_id not in self._following
+            if new:
+                self._following.add(device_id)
+        if new:
+            self.subscribe_state(device_id)
+        if known is not None:
+            link.push(device_id, known, once=ask if once else None)
+            return
+        asyncio.get_running_loop().create_task(self._fetch(device_id, link if once else None, ask))
+
+    async def _fetch(
+        self, device_id: str, once_link: BoardLink | None = None, once: tuple[str, str | None] | None = None
+    ) -> None:
+        """A followed device's attributes now, from homeCore's API: its state
+        topic carries only what changes, and its retained whole state can be
+        old. *once_link*: send *once* to that board alone."""
+        try:
+            attrs: dict | None = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: self._home().attributes(device_id)
+            )
+        except bridge.AskError as err:
+            logger.warning("A board asks for %s: %s", device_id, err)
+            attrs = None
+        if attrs is not None:
+            with self._follow_lock:
+                if device_id in self._following:
+                    self._followed.setdefault(device_id, attrs)
+                    attrs = self._followed[device_id]
+        if once_link is not None:
+            once_link.push(device_id, attrs, once=once)
+        else:
+            self._push_now(device_id, attrs)
+
+    def on_api_access(self, url: str, key: str, scopes: list[str]) -> None:
+        """homeCore gave the plugin its key, maybe after a board already asked
+        for values (they went as unavailable): read them now."""
+        if self._loop is None:
+            return
+
+        def again() -> None:
+            with self._follow_lock:
+                missing = sorted(self._following - set(self._followed))
+            for d in missing:
+                asyncio.get_running_loop().create_task(self._fetch(d))
+
+        self._loop.call_soon_threadsafe(again)
+
+    def on_state(self, device_id: str, state: dict, retain: bool = False) -> None:
+        with self._follow_lock:
+            if device_id not in self._following:
+                return
+            if retain and device_id in self._followed:
+                return  # what the API said is newer than a retained state
+            self._followed[device_id] = dict(state)
+        self._push(device_id)
+
+    def on_state_partial(self, device_id: str, patch: dict) -> None:
+        with self._follow_lock:
+            if device_id not in self._followed:
+                return  # nothing to apply it to yet; the API read is coming
+            self._followed[device_id] = bridge.apply_partial(self._followed[device_id], patch)
+        self._push(device_id)
+
+    def _push(self, device_id: str) -> None:
+        if self._loop is not None:
+            with self._follow_lock:
+                attrs = self._followed.get(device_id)
+            self._loop.call_soon_threadsafe(self._push_now, device_id, attrs)
+
+    def _push_now(self, device_id: str, attrs: dict | None) -> None:
+        for link in list(self.links.values()):
+            if any(d == device_id for d, _ in link.wants):
+                link.push(device_id, attrs)
+
+    def unfollow_unwanted(self) -> None:
+        """Stop following devices no board asks for any more; in the event loop."""
+        wanted = {d for link in self.links.values() for d, _ in link.wants}
+        with self._follow_lock:
+            gone = self._following - wanted
+            self._following -= gone
+            for d in gone:
+                self._followed.pop(d, None)
+        for d in gone:
+            self.unsubscribe_state(d)
 
     # ── notices ───────────────────────────────────────────────────────────
 
     def refresh_notices(self) -> None:
         notices = []
-        if self.store is not None and not self.store.all():
+        if self.store is not None and self.store.unreadable and not self.store.all():
+            notices.append(PluginNotice.warning(
+                "boards_unreadable", "The saved board list couldn't be read, so no boards are connected.",
+                remedy=f"It was kept as {self.store.unreadable}. Add the boards again on this page."))  # fmt: skip
+        elif self.store is not None and not self.store.all():
             notices.append(PluginNotice.info(
                 "no_boards", "No ESPHome boards have been added yet.",
                 remedy="Add one on this page with its address and API encryption key."))  # fmt: skip
         now = time.monotonic()
         for link in list(self.links.values()):
+            if link.refused and not link.record.allow_actions:
+                who = link.record.name or link.record.node or link.record.host
+                notices.append(PluginNotice.warning(
+                    f"board_actions_{link.record.id}",
+                    f"{who} asked homeCore to run {link.refused}, but may not control homeCore devices.",
+                    remedy="Allow it under the board on this page, or take the action out of its YAML."))  # fmt: skip
             down = link.down_since
             if down is None or now - down < NOTICE_GRACE_SECS:
                 continue
@@ -672,11 +964,7 @@ class EspHomePlugin(PluginBase):
     def _add_board(self, params: dict, ctx: StreamContext) -> None:
         assert self.store is not None
         host, port = check_host(params.get("host", "")), check_port(params.get("port"))
-        if host.endswith(".local") and not self.store.discovery:
-            raise BoardError(
-                f"{host} needs mDNS to find, and finding boards on the network is off; "
-                "give the board's IP address (a fixed one, from your router, is best)"
-            )
+        self._check_findable(host)
         key = check_key(params.get("key", ""))
         name = str(params.get("name") or "").strip()
         ctx.progress(percent=10, message=f"Connecting to {host}:{port}")
@@ -689,6 +977,15 @@ class EspHomePlugin(PluginBase):
         logger.info("Added board %s at %s:%d", node, host, port)
         self.refresh_notices()
         ctx.complete({"board": rec.public(), "board_name": info.friendly_name or info.name})
+
+    def _check_findable(self, host: str) -> None:
+        """A ``.local`` name needs mDNS, which is off unless an admin turned it on."""
+        assert self.store is not None
+        if host.endswith(".local") and not self.store.discovery:
+            raise BoardError(
+                f"{host} needs mDNS to find, and finding boards on the network is off; "
+                "give the board's IP address (a fixed one, from your router, is best)"
+            )
 
     def _set_builder(self, params: dict) -> dict:
         assert self.store is not None
@@ -756,25 +1053,46 @@ class EspHomePlugin(PluginBase):
         port = check_port(params["port"]) if params.get("port") else rec.port
         key = check_key(params["key"]) if params.get("key") else rec.key
         name = params.get("name")
+        allow = params.get("allow_actions")
+        if (host, port) != (rec.host, rec.port):
+            self._check_findable(host)
+            other = next(
+                (b for b in self.store.all() if b.id != rec.id and (b.host, b.port) == (host, port)), None
+            )
+            if other is not None:
+                raise BoardError(
+                    f"{host}:{port} is another board here, {other.name or other.node or other.id}"
+                )
         reconnect = (host, port, key) != (rec.host, rec.port, rec.key)
         if reconnect:
             ctx.progress(percent=20, message=f"Trying {host}:{port}")
             self._probe_sync(host, port, key, rec.node)
         rec = self.store.update(rec.id, host=host, port=port, key=key,
-                                name=None if name is None else str(name).strip())  # fmt: skip
+                                name=None if name is None else str(name).strip(),
+                                allow_actions=None if allow is None else bool(allow))  # fmt: skip
 
         async def restart() -> None:
             old = self.links.get(rec.id)
             if reconnect or old is None:
                 if old is not None:
                     await old.stop()
-                await self._start_link(rec)
+                new = await self._start_link(rec)
+                # Until it connects, its devices' commands are answered by
+                # the new connection ("isn't connected right now"), not sent
+                # to the one just closed.
+                with self._dev_lock:
+                    for device_id, (link, dev) in list(self.devices.items()):
+                        if link is old:
+                            self.devices[device_id] = (new, dev)
+                self.unfollow_unwanted()
                 return
             old.record = rec
+            if rec.allow_actions:
+                old.refused = ""
             if old.info is not None and old.board is not None:
                 # A new name: the same devices, renamed, from what the board
                 # reported last (it needn't be connected).
-                old.board = build_board(old.info, old.entities, title=rec.name or None)
+                old.board = build_board(old.info, old.entities, title=rec.name or None, services=old.services)
                 self.declare(old)
 
         self._submit(restart()).result(timeout=20)
@@ -795,6 +1113,8 @@ class EspHomePlugin(PluginBase):
                     self.devices.pop(device_id, None)
             for device_id in link.device_ids:
                 self.unregister_device(device_id)
+            assert self._loop is not None
+            self._loop.call_soon_threadsafe(self.unfollow_unwanted)
         logger.info("Removed board %s at %s", rec.node or rec.id, rec.host)
         self.refresh_notices()
         return {"removed": rec.id, "devices": len(link.device_ids) if link else 0}

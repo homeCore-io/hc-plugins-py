@@ -202,6 +202,8 @@ class EspHomePage extends HTMLElement {
 				break;
 			case 'remove':
 				return this.#remove(board);
+			case 'allow':
+				return this.#allow(board);
 			case 'discovery':
 				return this.#setDiscovery(!this.#discovery);
 			case 'discover':
@@ -271,6 +273,24 @@ class EspHomePage extends HTMLElement {
 		const end = await this.#stream('remove_board', { id: board.id });
 		this.#bad = end.stage !== 'complete';
 		this.#said = this.#bad ? end.message || `Couldn't remove ${who}.` : `Removed ${who}.`;
+		await this.#load();
+	}
+
+	async #allow(board) {
+		if (!board) return;
+		const on = !board.allow_actions;
+		const who = board.name || board.board_name || board.host;
+		if (on) {
+			const ok = await this.#host.ui.confirm({
+				title: `Let ${who} control homeCore devices?`,
+				body: 'Its YAML\'s homeassistant.action can then turn devices on and off, and send any command, to any device. Allow it only for a board whose YAML you wrote.',
+				go: 'Allow'
+			});
+			if (!ok) return;
+		}
+		const end = await this.#stream('update_board', { id: board.id, allow_actions: on });
+		this.#bad = end.stage !== 'complete';
+		this.#said = this.#bad ? end.message || 'That didn\'t work.' : on ? `${who} may control homeCore devices.` : `${who} may no longer control homeCore devices.`;
 		await this.#load();
 	}
 
@@ -349,7 +369,9 @@ class EspHomePage extends HTMLElement {
 				</div>
 				${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}
 				${b.skipped?.length ? `<span class="hc-quiet">Not shown in homeCore yet: ${esc(b.skipped.join(', '))}</span>` : ''}
-				${admin ? `<div class="row"><button class="hc-pill" data-do="change" data-id="${esc(b.id)}">Change</button><button class="hc-pill danger" data-do="remove" data-id="${esc(b.id)}">Remove</button></div>` : ''}
+				${b.reads?.length ? `<span class="hc-quiet">Reads from homeCore: ${esc(b.reads.join(', '))}</span>` : ''}
+				${b.allow_actions ? '<span class="hc-quiet">May control homeCore devices.</span>' : b.refused ? `<p class="err">It asked to run ${esc(b.refused)}, but may not control homeCore devices.</p>` : ''}
+				${admin ? `<div class="row"><button class="hc-pill" data-do="change" data-id="${esc(b.id)}">Change</button><button class="hc-pill" data-do="allow" data-id="${esc(b.id)}">${b.allow_actions ? 'Stop it controlling devices' : 'Let it control devices'}</button><button class="hc-pill danger" data-do="remove" data-id="${esc(b.id)}">Remove</button></div>` : ''}
 			</div>`;
 		}).join('')}
 	</div>

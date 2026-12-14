@@ -300,3 +300,79 @@ def test_signal_strength_takes_the_shared_name_and_names_have_no_hyphens():
     pct = [SensorInfo(object_id="link-quality", key=20, name="Link quality",
                       device_class="signal_strength", unit_of_measurement="%")]  # fmt: skip
     assert "link_quality" in build_board(INFO, pct).board.attributes
+
+
+def test_a_reading_in_a_unit_homecore_cannot_convert_keeps_its_own_name():
+    es = [
+        SensorInfo(object_id="wind", key=30, name="Wind", device_class="wind_speed",
+                   unit_of_measurement="km/h", accuracy_decimals=1),
+        SensorInfo(object_id="gust", key=31, name="Gust", device_class="wind_speed",
+                   unit_of_measurement="Bft"),
+        SensorInfo(object_id="tank", key=32, name="Tank", device_class="pressure",
+                   unit_of_measurement="psi", accuracy_decimals=1),
+        SensorInfo(object_id="co2_mass", key=33, name="CO2", device_class="carbon_dioxide",
+                   unit_of_measurement="mg/m³"),
+        SensorInfo(object_id="lux", key=34, name="Light", device_class="illuminance",
+                   unit_of_measurement="lx"),
+    ]  # fmt: skip
+    b = build_board(INFO, es)
+    a = b.board.attributes
+    assert a["wind_speed"]["unit"] == "m/s"
+    assert values(b, SensorState(key=30, state=36.0)) == {"wind_speed": 10.0}
+    assert a["gust"]["unit"] == "Bft"
+    assert values(b, SensorState(key=31, state=5.0)) == {"gust": 5.0}
+    assert a["pressure"]["unit"] == "hPa"
+    assert values(b, SensorState(key=32, state=1.0)) == {"pressure": 68.9}
+    assert a["co2_mass"]["unit"] == "mg/m³" and "co2" not in a
+    assert "illuminance" in a
+
+
+def test_a_text_pattern_python_cannot_read_is_left_to_the_board():
+    from aioesphomeapi import TextInfo
+
+    t = TextInfo(object_id="code", key=40, name="Code", min_length=0, max_length=8, pattern="(?<n>[0-9]+)")
+    b = build_board(INFO, [t])
+    calls = command_calls(b.board, {"code": "1234"})
+    assert calls[0].kwargs["state"] == "1234"
+
+
+def test_on_or_off_in_a_command_wins_over_a_brightness_with_it():
+    light = build_board(INFO, entities()).devices[0]
+    [c] = command_calls(light, {"on": False, "brightness_pct": 50})
+    assert c.kwargs == {"key": 1, "state": False, "brightness": 0.5}
+    [c] = command_calls(light, {"on": True, "brightness_pct": 0})
+    assert c.kwargs == {"key": 1, "state": True}
+
+
+def test_the_boards_own_actions_are_actions_on_its_device():
+    from aioesphomeapi import SupportsResponseType, UserService, UserServiceArg, UserServiceArgType
+
+    svcs = [
+        UserService(name="play_rtttl", key=50, args=[UserServiceArg(name="song", type=UserServiceArgType.STRING)]),
+        UserService(name="set_level", key=51, supports_response=SupportsResponseType.STATUS, args=[
+            UserServiceArg(name="level", type=UserServiceArgType.INT),
+            UserServiceArg(name="fade", type=UserServiceArgType.BOOL, optional=True, default_value="true"),
+            UserServiceArg(name="steps", type=UserServiceArgType.FLOAT_ARRAY, optional=True),
+        ]),
+    ]  # fmt: skip
+    b = build_board(INFO, entities(), services=svcs)
+    acts = {a["id"]: a for a in b.board.actions}
+    assert acts["run_play_rtttl"]["label"] == "Play rtttl"
+    assert acts["run_play_rtttl"]["params"] == [
+        {"name": "song", "kind": "string", "label": "Song", "required": True}
+    ]
+    assert [p["kind"] for p in acts["run_set_level"]["params"]] == ["int", "bool", "json"]
+    assert acts["run_set_level"]["params"][1]["default"] is True
+
+    [c] = command_calls(b.board, {"action": "run_set_level", "level": "40", "correlation_id": "x"})
+    assert c.method == "execute_service"
+    assert c.kwargs["data"] == {"level": 40, "fade": True, "steps": []}
+    assert c.kwargs["return_response"] is False
+    [c] = command_calls(b.board, {"action": "run_play_rtttl", "song": "siren:d=8"})
+    assert "return_response" not in c.kwargs
+    with pytest.raises(CommandError, match="needs level"):
+        command_calls(b.board, {"action": "run_set_level"})
+    with pytest.raises(CommandError, match="whole number"):
+        command_calls(b.board, {"action": "run_set_level", "level": 2.5})
+    with pytest.raises(CommandError, match="takes no"):
+        command_calls(b.board, {"action": "run_play_rtttl", "song": "x", "volume": 3})

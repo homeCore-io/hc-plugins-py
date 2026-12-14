@@ -17,6 +17,7 @@ valve, lock or climate) is a device of its own, sitting behind the board.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -56,6 +57,7 @@ from aioesphomeapi import (
     SelectState,
     SensorInfo,
     SensorState,
+    SupportsResponseType,
     SwitchInfo,
     SwitchState,
     TemperatureUnit,
@@ -63,6 +65,8 @@ from aioesphomeapi import (
     TextSensorInfo,
     TextSensorState,
     TextState,
+    UserService,
+    UserServiceArgType,
     ValveInfo,
     ValveState,
 )
@@ -155,9 +159,13 @@ _CONVERT: dict[str, dict[str, Callable[[float], float]]] = {
     "power_w": {"W": lambda v: v, "kW": lambda v: v * 1000},
     "energy_kwh": {"kWh": lambda v: v, "Wh": lambda v: v / 1000, "MWh": lambda v: v * 1000},
     "pressure": {"hPa": lambda v: v, "mbar": lambda v: v, "Pa": lambda v: v / 100,
-                 "kPa": lambda v: v * 10, "inHg": lambda v: v * 33.8639},
+                 "kPa": lambda v: v * 10, "cbar": lambda v: v * 10, "bar": lambda v: v * 1000,
+                 "inHg": lambda v: v * 33.8639, "mmHg": lambda v: v * 1.333224,
+                 "psi": lambda v: v * 68.94757},
     "current_a": {"A": lambda v: v, "mA": lambda v: v / 1000},
     "voltage": {"V": lambda v: v, "mV": lambda v: v / 1000},
+    "wind_speed": {"m/s": lambda v: v, "km/h": lambda v: v / 3.6, "mph": lambda v: v * 0.44704,
+                   "kn": lambda v: v * 0.514444, "ft/s": lambda v: v * 0.3048},
 }  # fmt: skip
 
 _TERM_UNIT = {
@@ -173,6 +181,22 @@ _TERM_UNIT = {
     "co2": "ppm",
     "wind_speed": "m/s",
 }
+
+#: Other spellings of a shared reading's own unit.
+_SAME_UNIT = {"illuminance": {"lx"}}
+
+
+def _unit_fits(term: str, unit: str | None) -> bool:
+    """Whether a reading in *unit* can take *term*'s shared name: its unit is
+    the term's own, or one :data:`_CONVERT` turns into it. Wind in Beaufort or
+    a pressure in an unlisted unit keeps the entity's own name and unit rather
+    than be labelled with the wrong one."""
+    if term == "rssi":
+        return unit == "dBm"  # a signal_strength in % is something else
+    if not unit or unit == _TERM_UNIT.get(term) or unit in _SAME_UNIT.get(term, ()):
+        return True
+    return unit in _CONVERT.get(term, {})
+
 
 _HVAC_MODE = {
     ClimateMode.OFF: "off",
@@ -244,6 +268,9 @@ class Device:
     attr_entities: dict[str, tuple[str, EntityInfo]] = field(default_factory=dict)
     #: On the board device: action id → the button behind it.
     buttons: dict[str, ButtonInfo] = field(default_factory=dict)
+    #: On the board device: action id → the action its YAML defines
+    #: (``api: actions:``).
+    services: dict[str, UserService] = field(default_factory=dict)
 
     @property
     def state_keys(self) -> list[str]:
@@ -311,9 +338,15 @@ def node_of(info: DeviceInfo) -> str:
     return node
 
 
-def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None = None) -> Board:
+def build_board(
+    info: DeviceInfo,
+    entities: list[EntityInfo],
+    title: str | None = None,
+    services: list[UserService] | None = None,
+) -> Board:
     """Turn a board's entity list into homeCore devices, named *title* (the
-    board's own friendly name when None)."""
+    board's own friendly name when None). *services* are the actions its
+    YAML defines (``api: actions:``): actions on the board's device."""
     node = node_of(info)
     title = title or info.friendly_name or info.name
     board = Device(local=node, name=title, device_type="sensor")
@@ -357,7 +390,7 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
         cat = e.entity_category
         if domain == "sensor":
             term = SENSOR_TERMS.get(e.device_class)
-            if term == "rssi" and e.unit_of_measurement != "dBm":
+            if term is not None and not _unit_fits(term, e.unit_of_measurement):
                 term = None
             # A diagnostic reading (the chip's own temperature) keeps its own
             # name: `temperature` is the temperature *here*. One about the
@@ -401,9 +434,91 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
         board.attr_entities[name] = (domain, e)
         routes[(domain, e.device_id, e.key)] = (board, domain, e, name)
 
+    for svc in services or []:
+        action_id = f"run_{local_id(svc.name) or svc.key}"
+        if action_id in board.services:
+            continue
+        board.services[action_id] = svc
+        out: dict[str, Any] = {"id": action_id, "label": _sentence(svc.name), "category": "Board actions"}
+        if svc.description:
+            out["description"] = svc.description
+        params = [_param(a) for a in svc.args]
+        if params:
+            out["params"] = params
+        board.actions.append(out)
+
     board.device_type = _board_type(board)
     board.primary = [n for n, a in board.attributes.items() if "category" not in a][:3]
     return Board(node=node, board=board, devices=devices, routes=routes, skipped=skipped)
+
+
+def _sentence(name: str) -> str:
+    """``play_rtttl`` → ``Play rtttl``: an action's name as a label."""
+    words = re.sub(r"[_\-]+", " ", name).strip()
+    return words[:1].upper() + words[1:] if words else name
+
+
+_PARAM_KIND = {
+    UserServiceArgType.BOOL: "bool",
+    UserServiceArgType.INT: "int",
+    UserServiceArgType.FLOAT: "float",
+    UserServiceArgType.STRING: "string",
+}
+_ITEM = {
+    UserServiceArgType.BOOL_ARRAY: UserServiceArgType.BOOL,
+    UserServiceArgType.INT_ARRAY: UserServiceArgType.INT,
+    UserServiceArgType.FLOAT_ARRAY: UserServiceArgType.FLOAT,
+    UserServiceArgType.STRING_ARRAY: UserServiceArgType.STRING,
+}
+
+
+def _param(arg: Any) -> dict:
+    """One argument of a board's action as a homeCore action parameter. A list
+    has no typed control, so it is a JSON list."""
+    out: dict[str, Any] = {"name": arg.name, "kind": _PARAM_KIND.get(arg.type, "json"),
+                           "label": _sentence(arg.name), "required": not arg.optional}  # fmt: skip
+    if arg.default_value:
+        try:
+            out["default"] = _arg_value(arg.type, arg.default_value, arg.name)
+        except CommandError:
+            pass
+    return out
+
+
+def _arg_value(kind: Any, v: Any, name: str) -> Any:
+    """A value for one argument of a board's action, of the type it declares.
+    Text is read as the type too: a value from a rule or a template comes as
+    text as often as not."""
+    if kind in _ITEM:
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except ValueError:
+                v = [x.strip() for x in v.split(",") if x.strip()]
+        if not isinstance(v, list):
+            raise CommandError(f"{name} is a list")
+        return [_arg_value(_ITEM[kind], x, name) for x in v]
+    if kind == UserServiceArgType.BOOL:
+        if isinstance(v, str) and v.strip().lower() in ("true", "on", "yes", "1", "false", "off", "no", "0"):
+            return v.strip().lower() in ("true", "on", "yes", "1")
+        if isinstance(v, (bool, int)) and not isinstance(v, float):
+            return bool(v)
+        raise CommandError(f"{name} is true or false")
+    if kind == UserServiceArgType.INT:
+        try:
+            f = float(v)
+        except (TypeError, ValueError) as err:
+            raise CommandError(f"{name} is a whole number") from err
+        if isinstance(v, bool) or not math.isfinite(f) or f != int(f):
+            raise CommandError(f"{name} is a whole number")
+        return int(f)
+    if kind == UserServiceArgType.FLOAT:
+        if isinstance(v, bool):
+            raise CommandError(f"{name} is a number")
+        return _clamp(v, -math.inf, math.inf)
+    if v is None or isinstance(v, (dict, list)):
+        raise CommandError(f"{name} is text")
+    return str(v)
 
 
 def _board_type(board: Device) -> str:
@@ -696,11 +811,11 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
             kw["state"] = bool(wanted["on"])
         if "brightness_pct" in wanted:
             pct = _clamp(wanted["brightness_pct"], 0, 100)
-            if pct == 0:
-                kw["state"] = False
-            else:
-                kw["state"] = True
+            if pct > 0:
                 kw["brightness"] = pct / 100
+            # 0 % is off and more is on, unless the command says on or off
+            # itself: on: false with a brightness sets it for next time.
+            kw.setdefault("state", pct > 0)
         if "color_rgb" in wanted:
             c = wanted["color_rgb"] or {}
             try:
@@ -735,12 +850,10 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
             kw["state"] = bool(wanted["on"])
         if "speed_pct" in wanted:
             pct = _clamp(wanted["speed_pct"], 0, 100)
-            if pct == 0:
-                kw["state"] = False
-            else:
+            if pct > 0:
                 count = e.supported_speed_count or 1
-                kw["state"] = True
                 kw["speed_level"] = max(1, round(pct * count / 100))
+            kw.setdefault("state", pct > 0)
         if "oscillating" in wanted:
             kw["oscillating"] = bool(wanted["oscillating"])
         if "preset" in wanted:
@@ -790,6 +903,9 @@ def command_calls(dev: Device, payload: dict) -> list[Call]:
 
 def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
     if action is not None:
+        svc = dev.services.get(str(action))
+        if svc is not None:
+            return [_service_call(svc, _settings({k: v for k, v in payload.items() if k != "action"}))]
         btn = dev.buttons.get(str(action))
         if btn is None:
             raise CommandError(f"{dev.name} has no action {action!r}")
@@ -813,12 +929,49 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
             text = str(value)
             if not e.min_length <= len(text) <= e.max_length:
                 raise CommandError(f"{name} must be {e.min_length}–{e.max_length} characters")
-            if e.pattern and not re.fullmatch(e.pattern, text):
+            if e.pattern and not _matches(e.pattern, text):
                 raise CommandError(f"{name} doesn't match the board's pattern {e.pattern}")
             calls.append(Call("text_command", {**_ref(e), "state": text}))
     if not calls:
         raise CommandError("nothing to do")
     return calls
+
+
+def _matches(pattern: str, text: str) -> bool:
+    """Whether *text* fits a text entity's pattern. The pattern is the board's
+    (a JavaScript regex for its web page); one Python can't read is left to
+    the board, which checks it again, rather than refuse every value."""
+    try:
+        return re.fullmatch(pattern, text) is not None
+    except re.error:
+        return True
+
+
+def _service_call(svc: UserService, given: dict) -> Call:
+    """Running one of the board's own actions: every argument, as its type.
+    The board needs each one, so a missing optional one gets its default, or
+    its type's empty value."""
+    unknown = sorted(set(given) - {a.name for a in svc.args})
+    if unknown:
+        raise CommandError(f"{svc.name} takes no {', '.join(unknown)}")
+    data: dict[str, Any] = {}
+    for a in svc.args:
+        if a.name in given:
+            data[a.name] = _arg_value(a.type, given[a.name], a.name)
+        elif not a.optional:
+            raise CommandError(f"{svc.name} needs {a.name}")
+        elif a.default_value:
+            data[a.name] = _arg_value(a.type, a.default_value, a.name)
+        else:
+            data[a.name] = [] if a.type in _ITEM else {UserServiceArgType.BOOL: False, UserServiceArgType.INT: 0,
+                                                      UserServiceArgType.FLOAT: 0.0}.get(a.type, "")  # fmt: skip
+    # An action that reports how it went (ESPHome 2025.10+) is waited on, so
+    # the command says whether it worked; the rest are sent and done.
+    reports = svc.supports_response not in (None, SupportsResponseType.NONE)
+    kw: dict[str, Any] = {"service": svc, "data": data}
+    if reports:
+        kw["return_response"] = svc.supports_response == SupportsResponseType.ONLY
+    return Call("execute_service", kw)
 
 
 def _ref(e: EntityInfo) -> dict[str, int]:

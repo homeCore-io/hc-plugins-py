@@ -10,13 +10,17 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
 import os
 import secrets
 import tempfile
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 
 DEFAULT_PORT = 6053
+
+logger = logging.getLogger("hc_esphome")
 
 
 class BoardError(ValueError):
@@ -43,6 +47,9 @@ class BoardRecord:
     #: is removed from homeCore when it comes back; otherwise homeCore would
     #: keep it with its last value.
     keys: dict[str, list[str]] = field(default_factory=dict)
+    #: May its YAML's ``homeassistant.action`` control homeCore devices? Off
+    #: until an admin allows it, as in Home Assistant.
+    allow_actions: bool = False
 
     def public(self) -> dict:
         out = asdict(self)
@@ -101,13 +108,25 @@ class BoardStore:
     def __init__(self, path: str) -> None:
         self.path = path
         self._lock = threading.Lock()
+        #: Where an unreadable boards.json was moved, for the plugin's notice.
+        self.unreadable = ""
         self._doc = self._load()
 
     def _load(self) -> StoreDoc:
         try:
             with open(self.path, encoding="utf-8") as f:
                 raw = json.load(f)
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON object")  # noqa: TRY004  # handled below with bad JSON
         except FileNotFoundError:
+            return StoreDoc()
+        except ValueError as err:
+            # Starting with no boards would save over it at the first change,
+            # keys and all: kept beside it instead, for someone to look at.
+            self.unreadable = f"{self.path}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}"
+            os.replace(self.path, self.unreadable)
+            logger.error("%s can't be read (%s); moved to %s, starting with no boards",
+                         self.path, err, self.unreadable)  # fmt: skip
             return StoreDoc()
         boards = []
         for b in raw.get("boards", []):
@@ -210,7 +229,16 @@ class BoardStore:
             for b in self._doc.boards:
                 if b.id == board_id:
                     for k, v in changes.items():
-                        if v is not None and k in ("host", "port", "key", "name", "node", "devices", "keys"):
+                        if v is not None and k in (
+                            "host",
+                            "port",
+                            "key",
+                            "name",
+                            "node",
+                            "devices",
+                            "keys",
+                            "allow_actions",
+                        ):
                             setattr(b, k, v)
                     self._save()
                     return BoardRecord(**asdict(b))
