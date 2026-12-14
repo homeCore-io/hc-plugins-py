@@ -86,7 +86,10 @@ class Locked(Fake):
         want = "Basic " + __import__("base64").b64encode(b"admin:s3cret").decode()
         if self.headers.get("Authorization") == want:
             return super().do_GET()
-        Locked.tries += 1
+        # As the real one: only a wrong password counts toward the lockout,
+        # not a request with none.
+        if self.headers.get("Authorization"):
+            Locked.tries += 1
         body = (
             b"Too many failed attempts; try again later" if Locked.tries > 3 else b"Authentication required"
         )
@@ -122,3 +125,40 @@ def test_a_missing_or_wrong_sign_in_is_said_in_words(locked):
         except BoardError as err:
             last = str(err)
     assert "too many tries" in last
+
+
+def test_whether_it_has_a_password_is_asked_without_signing_in(url, locked):
+    assert builder.has_password(url) is False
+    assert builder.has_password(locked) is True
+    assert Locked.tries == 0  # asking costs no try
+    assert builder.has_password("http://127.0.0.1:1") is None
+
+
+def test_what_cant_be_reached_says_what_to_give_instead(monkeypatch):
+    import ssl
+
+    def fail(reason):
+        def urlopen(*a, **k):
+            raise __import__("urllib.error").error.URLError(reason)
+
+        monkeypatch.setattr(builder.urllib.request, "urlopen", urlopen)
+        with pytest.raises(BoardError) as err:
+            builder.list_boards("https://10.0.0.9:6443")
+        return str(err.value)
+
+    said = fail(ssl.SSLCertVerificationError(1, "self-signed certificate"))
+    assert "isn't one homeCore trusts" in said and "http://<machine>:6052" in said
+    assert builder.LOCAL_URL in said
+    said = fail(ConnectionRefusedError(111, "refused"))
+    assert "nothing answers at 10.0.0.9:6443" in said and "where the plugin runs" in said
+    said = fail(TimeoutError("timed out"))
+    assert "didn't answer within 8 seconds" in said
+    said = fail(__import__("socket").gaierror(-2, "Name or service not known"))
+    assert "isn't a name" in said
+
+
+def test_a_device_builder_on_this_machine_is_found(monkeypatch, url):
+    monkeypatch.setattr(builder, "LOCAL_URL", url)
+    assert builder.local_builder() == url
+    monkeypatch.setattr(builder, "LOCAL_URL", "http://127.0.0.1:1")
+    assert builder.local_builder() == ""

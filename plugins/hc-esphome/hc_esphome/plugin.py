@@ -551,6 +551,12 @@ class EspHomePlugin(PluginBase):
         self._dev_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started = False
+        #: Whether the Device Builder set here has no password: None until
+        #: it's been asked (and when it can't be reached).
+        self._builder_open: bool | None = None
+        #: (when, address): a Device Builder on this machine, looked for
+        #: while none is set, to offer on the page.
+        self._local_builder: tuple[float, str] | None = None
         self._time_zone_heard: asyncio.Event = asyncio.Event()
         #: What boards' homeassistant sensors follow: homeCore device id →
         #: its attributes as last heard (once known); and the ids followed.
@@ -589,6 +595,10 @@ class EspHomePlugin(PluginBase):
         # board's notice, not the plugin's status); over an "offline" kept
         # from the last stop.
         self.publish_plugin_status("active")
+        if self.store.builder_url:
+            self._loop.call_soon_threadsafe(
+                lambda: self._loop.run_in_executor(None, self._check_builder_open)
+            )
         self.refresh_notices()
         # The first notices wait out the grace period; look again after it.
         self._loop.call_soon_threadsafe(self._loop.call_later, NOTICE_GRACE_SECS + 1, self.refresh_notices)
@@ -890,6 +900,14 @@ class EspHomePlugin(PluginBase):
                 notices.append(PluginNotice.warning(
                     f"board_{link.record.id}", f"{who}: {link.error or 'not reachable'}",
                     remedy="Fix it on this page, under the board."))  # fmt: skip
+        if self._builder_open and self.store is not None and self.store.builder_url:
+            notices.append(PluginNotice.warning(
+                "builder_no_password",
+                f"The Device Builder at {self.store.builder_url} has no password: anyone on your network "
+                "can open it, read every board's API key and your Wi-Fi password, and install firmware "
+                "on your boards.",
+                remedy="Set ESPHOME_USERNAME and ESPHOME_PASSWORD on its container and restart it, then "
+                       "give them here with Sign in."))  # fmt: skip
         self.notices.set(notices)
 
     # ── actions ───────────────────────────────────────────────────────────
@@ -902,7 +920,9 @@ class EspHomePlugin(PluginBase):
                 return {"boards": [link.public() for link in list(self.links.values())],
                         "discovery": self.store.discovery, "docs": DOCS,
                         "builder_url": self.store.builder_url,
-                        "builder_username": self.store.builder_username}  # fmt: skip
+                        "builder_username": self.store.builder_username,
+                        "builder_open": bool(self._builder_open and self.store.builder_url),
+                        "builder_here": "" if self.store.builder_url else self._builder_here()}  # fmt: skip
             if action == "add_board":
                 self._add_board(params, ctx)
                 return None
@@ -1002,7 +1022,24 @@ class EspHomePlugin(PluginBase):
             # It answers, as a Device Builder, and takes this sign-in.
             builder.list_boards(url, (username, password) if username else None)
         self.store.set_builder(url, username, password)
-        return {"builder_url": self.store.builder_url, "builder_username": self.store.builder_username}
+        self._check_builder_open()
+        return {"builder_url": self.store.builder_url, "builder_username": self.store.builder_username,
+                "builder_open": bool(self._builder_open)}  # fmt: skip
+
+    def _check_builder_open(self) -> None:
+        """Ask the Device Builder, without signing in, whether it needs a
+        password, and say so in the notices if it doesn't."""
+        url = self.store.builder_url if self.store is not None else ""
+        self._builder_open = (builder.has_password(url) is False) if url else None
+        self.refresh_notices()
+
+    def _builder_here(self) -> str:
+        """A Device Builder answering on this machine, to offer while none is
+        set; looked for once a minute at most."""
+        now = time.monotonic()
+        if self._local_builder is None or now - self._local_builder[0] > 60:
+            self._local_builder = (now, builder.local_builder())
+        return self._local_builder[1]
 
     def _builder_boards(self) -> dict:
         assert self.store is not None
@@ -1015,7 +1052,8 @@ class EspHomePlugin(PluginBase):
             item = b.public()
             item["added"] = b.node in known
             out.append(item)
-        return {"boards": out, "builder_url": url}
+        self._check_builder_open()
+        return {"boards": out, "builder_url": url, "builder_open": bool(self._builder_open)}
 
     def _add_from_builder(self, params: dict, ctx: StreamContext) -> None:
         """Add a Device Builder board: its key and port from its YAML, its
