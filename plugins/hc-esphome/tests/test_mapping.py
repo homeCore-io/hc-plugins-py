@@ -342,3 +342,37 @@ def test_on_or_off_in_a_command_wins_over_a_brightness_with_it():
     assert c.kwargs == {"key": 1, "state": False, "brightness": 0.5}
     [c] = command_calls(light, {"on": True, "brightness_pct": 0})
     assert c.kwargs == {"key": 1, "state": True}
+
+
+def test_the_boards_own_actions_are_actions_on_its_device():
+    from aioesphomeapi import SupportsResponseType, UserService, UserServiceArg, UserServiceArgType
+
+    svcs = [
+        UserService(name="play_rtttl", key=50, args=[UserServiceArg(name="song", type=UserServiceArgType.STRING)]),
+        UserService(name="set_level", key=51, supports_response=SupportsResponseType.STATUS, args=[
+            UserServiceArg(name="level", type=UserServiceArgType.INT),
+            UserServiceArg(name="fade", type=UserServiceArgType.BOOL, optional=True, default_value="true"),
+            UserServiceArg(name="steps", type=UserServiceArgType.FLOAT_ARRAY, optional=True),
+        ]),
+    ]  # fmt: skip
+    b = build_board(INFO, entities(), services=svcs)
+    acts = {a["id"]: a for a in b.board.actions}
+    assert acts["run_play_rtttl"]["label"] == "Play rtttl"
+    assert acts["run_play_rtttl"]["params"] == [
+        {"name": "song", "kind": "string", "label": "Song", "required": True}
+    ]
+    assert [p["kind"] for p in acts["run_set_level"]["params"]] == ["int", "bool", "json"]
+    assert acts["run_set_level"]["params"][1]["default"] is True
+
+    [c] = command_calls(b.board, {"action": "run_set_level", "level": "40", "correlation_id": "x"})
+    assert c.method == "execute_service"
+    assert c.kwargs["data"] == {"level": 40, "fade": True, "steps": []}
+    assert c.kwargs["return_response"] is False
+    [c] = command_calls(b.board, {"action": "run_play_rtttl", "song": "siren:d=8"})
+    assert "return_response" not in c.kwargs
+    with pytest.raises(CommandError, match="needs level"):
+        command_calls(b.board, {"action": "run_set_level"})
+    with pytest.raises(CommandError, match="whole number"):
+        command_calls(b.board, {"action": "run_set_level", "level": 2.5})
+    with pytest.raises(CommandError, match="takes no"):
+        command_calls(b.board, {"action": "run_play_rtttl", "song": "x", "volume": 3})

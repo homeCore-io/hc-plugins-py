@@ -47,6 +47,9 @@ class BoardRecord:
     #: is removed from homeCore when it comes back; otherwise homeCore would
     #: keep it with its last value.
     keys: dict[str, list[str]] = field(default_factory=dict)
+    #: May its YAML's ``homeassistant.action`` control homeCore devices? Off
+    #: until an admin allows it, as in Home Assistant.
+    allow_actions: bool = False
 
     def public(self) -> dict:
         out = asdict(self)
@@ -226,7 +229,16 @@ class BoardStore:
             for b in self._doc.boards:
                 if b.id == board_id:
                     for k, v in changes.items():
-                        if v is not None and k in ("host", "port", "key", "name", "node", "devices", "keys"):
+                        if v is not None and k in (
+                            "host",
+                            "port",
+                            "key",
+                            "name",
+                            "node",
+                            "devices",
+                            "keys",
+                            "allow_actions",
+                        ):
                             setattr(b, k, v)
                     self._save()
                     return BoardRecord(**asdict(b))

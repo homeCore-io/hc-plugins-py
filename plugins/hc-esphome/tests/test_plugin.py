@@ -52,10 +52,26 @@ class FakeClient:
     async def device_info_and_list_entities(self):
         if self.fail is not None:
             raise self.fail
-        return self.info, list(self.entities), []
+        return self.info, list(self.entities), list(self.services)
 
-    def subscribe_states(self, cb):
-        self.on_state = cb
+    def subscribe_home_assistant_states_and_services(self, on_state, on_service_call, on_state_sub,
+                                                     on_state_request=None):  # fmt: skip
+        self.on_state = on_state
+        self.on_service_call, self.on_state_sub, self.on_state_request = (
+            on_service_call,
+            on_state_sub,
+            on_state_request,
+        )
+
+    def send_home_assistant_state(self, entity_id, attribute, state):
+        self.sent.append(("state", (entity_id, attribute, state)))
+
+    def send_homeassistant_action_response(self, call_id, success=True, error_message=""):
+        self.sent.append(("answer", (call_id, success, error_message)))
+
+    async def execute_service(self, service, data, return_response=None):
+        self.sent.append(("execute_service", {"service": service.name, "data": data}))
+        return self.service_answer
 
     async def disconnect(self, force=False):
         self.disconnects += 1
@@ -66,6 +82,8 @@ class FakeClient:
             await asyncio.sleep(10.5)
 
     silent = False
+    service_answer = None
+    services = ()
 
     def __getattr__(self, name):
         if name.endswith("_command"):
@@ -547,3 +565,158 @@ def test_a_command_after_an_address_change_waits_for_the_new_connection(make_plu
     [(_, said)] = p.published("cmd/result")
     assert json.loads(said)["code"] == "unreachable" and "10.0.0.9" in json.loads(said)["message"]
     assert old_client.sent == []
+
+
+class FakeApi:
+    def __init__(self, devices):
+        self.devices, self.commands = devices, []
+
+    def attributes(self, device_id):
+        from hc_esphome.bridge import AskError
+
+        if device_id not in self.devices:
+            raise AskError("homeCore has no such device")
+        return dict(self.devices[device_id])
+
+    def command(self, device_id, payload):
+        self.commands.append((device_id, payload))
+
+
+def on_loop(plugin, fn, *args):
+    plugin._loop.call_soon_threadsafe(fn, *args)
+    settle(plugin)
+
+
+def until(cond, plugin):
+    import time
+
+    for _ in range(100):
+        settle(plugin)
+        if cond():
+            return
+        time.sleep(0.02)
+    raise AssertionError("never happened")
+
+
+def test_a_board_event_becomes_a_homecore_event(make_plugin):
+    from aioesphomeapi import HomeassistantServiceCall
+
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    connect(p, rec, client)
+    p.sent.clear()
+    call = HomeassistantServiceCall(service="esphome.doorbell", is_event=True, data={"presses": "2"})
+    on_loop(p, client.on_service_call, call)
+    [(topic, payload)] = [(t, m) for t, m in p.sent if t.startswith("homecore/events/")]
+    assert topic == "homecore/events/esphome_board_event"
+    assert json.loads(payload) == {"board": "atom-a", "device_id": "esphome.atom-a",
+                                   "event": "esphome.doorbell", "data": {"presses": 2}}  # fmt: skip
+
+
+def test_a_board_may_not_control_devices_until_allowed(make_plugin, monkeypatch):
+    from aioesphomeapi import HomeassistantServiceCall
+
+    p = make_plugin()
+    api = FakeApi({"hue.kitchen": {"on": False}})
+    monkeypatch.setattr(p, "_home", lambda: api)
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    link = connect(p, rec, client)
+    call = HomeassistantServiceCall(service="light.toggle", data={"entity_id": "hue.kitchen"}, call_id=7)
+    on_loop(p, client.on_service_call, call)
+    assert api.commands == []
+    assert ("answer", (7, False, "this board may not control homeCore devices")) in client.sent
+    assert f"board_actions_{rec.id}" in p.notices._notices
+    assert link.public()["refused"] == "light.toggle"
+
+    p._update_board({"id": rec.id, "allow_actions": True}, Ctx())
+    assert link.refused == ""
+    assert f"board_actions_{rec.id}" not in p.notices._notices
+    on_loop(p, client.on_service_call, call)
+    until(lambda: api.commands, p)
+    assert api.commands == [("hue.kitchen", {"on": True})]
+    until(lambda: ("answer", (7, True, "")) in client.sent, p)
+
+
+def test_a_homeassistant_sensor_follows_a_homecore_device(make_plugin, monkeypatch):
+    p = make_plugin()
+    api = FakeApi({"weather.out": {"temperature": 4.5, "on": None}})
+    monkeypatch.setattr(p, "_home", lambda: api)
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    link = connect(p, rec, client)
+    on_loop(p, client.on_state_sub, "weather.out", "temperature")
+    until(lambda: ("state", ("weather.out", "temperature", "4.5")) in client.sent, p)
+    assert link.public()["reads"] == ["weather.out temperature"]
+
+    # A change comes as a partial; one that leaves the value alone sends nothing.
+    p.on_state_partial("weather.out", {"temperature": 5.0})
+    until(lambda: ("state", ("weather.out", "temperature", "5")) in client.sent, p)
+    before = len(client.sent)
+    p.on_state_partial("weather.out", {"humidity": 80})
+    settle(p)
+    assert len(client.sent) == before
+    # An old retained whole state doesn't undo what the API said.
+    p.on_state("weather.out", {"temperature": 1.0}, retain=True)
+    settle(p)
+    assert len(client.sent) == before
+
+    # A device homeCore doesn't have reads as unavailable.
+    on_loop(p, client.on_state_sub, "weather.gone", None)
+    until(lambda: ("state", ("weather.gone", None, "unavailable")) in client.sent, p)
+
+    # Gone with the session: followed no more.
+    p._submit(link._on_disconnect(False)).result(timeout=5)
+    assert p._following == set() and link.wants == set()
+
+
+def test_a_boards_own_action_says_whether_it_worked(make_plugin):
+    from aioesphomeapi import ExecuteServiceResponse, SupportsResponseType, UserService, UserServiceArg
+
+    p = make_plugin()
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    client.services = [UserService(name="set_level", key=51, supports_response=SupportsResponseType.STATUS,
+                                   args=[UserServiceArg(name="level", type=1)])]  # fmt: skip
+    connect(p, rec, client)
+    client.service_answer = ExecuteServiceResponse(success=False, error_message="level too high")
+    p.sent.clear()
+    p.on_command("esphome.atom-a", {"action": "run_set_level", "level": 400})
+    until(lambda: p.published("cmd/result"), p)
+    [(_, said)] = p.published("cmd/result")
+    assert json.loads(said)["ok"] is False and json.loads(said)["message"] == "level too high"
+    assert ("execute_service", {"service": "set_level", "data": {"level": 400}}) in client.sent
+
+
+def test_values_asked_for_before_homecore_gave_the_key_are_read_when_it_does(make_plugin, monkeypatch):
+    from hc_esphome.bridge import AskError
+
+    p = make_plugin()
+    api = FakeApi({"weather.out": {"temperature": 4.5}})
+
+    def no_key():
+        raise AskError("homeCore hasn't given the plugin access to its devices")
+
+    monkeypatch.setattr(p, "_home", no_key)
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    connect(p, rec, client)
+    on_loop(p, client.on_state_sub, "weather.out", "temperature")
+    until(lambda: ("state", ("weather.out", "temperature", "unavailable")) in client.sent, p)
+    monkeypatch.setattr(p, "_home", lambda: api)
+    p.on_api_access("http://127.0.0.1:8080/api/v1", "k", ["devices:read"])
+    until(lambda: ("state", ("weather.out", "temperature", "4.5")) in client.sent, p)
+
+
+def test_removing_a_board_stops_following_what_it_read(make_plugin, monkeypatch):
+    p = make_plugin()
+    monkeypatch.setattr(p, "_home", lambda: FakeApi({"weather.out": {"temperature": 4.5}}))
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    client = FakeClient()
+    connect(p, rec, client)
+    on_loop(p, client.on_state_sub, "weather.out", "temperature")
+    until(lambda: p._followed, p)
+    p._remove_board(rec.id)
+    settle(p)
+    assert p._following == set() and p._followed == {}
