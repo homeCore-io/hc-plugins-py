@@ -51,6 +51,8 @@ class EspHomePage extends HTMLElement {
 	#builderErr = '';
 	#builderUser = '';
 	#builderSignIn = false;
+	#builderOpen = false;
+	#builderHere = '';
 	#timer;
 	#unsub;
 
@@ -106,6 +108,8 @@ class EspHomePage extends HTMLElement {
 			if (url !== this.#builderUrl) this.#builderBoards = null;
 			this.#builderUrl = url;
 			this.#builderUser = r.data.builder_username || '';
+			this.#builderOpen = !!r.data.builder_open;
+			this.#builderHere = r.data.builder_here || '';
 		}
 		if (this.#admin && this.#builderUrl && this.#builderBoards === null) await this.#loadBuilder();
 		this.#draw();
@@ -116,6 +120,7 @@ class EspHomePage extends HTMLElement {
 		const bad = end.stage !== 'complete';
 		this.#builderErr = bad ? end.message || 'The Device Builder did not answer.' : '';
 		this.#builderBoards = bad ? [] : (end.data?.boards ?? []);
+		if (!bad) this.#builderOpen = !!end.data?.builder_open;
 	}
 
 	async #setBuilder(url, username = '', password = '') {
@@ -376,7 +381,7 @@ class EspHomePage extends HTMLElement {
 		}).join('')}
 	</div>
 	${admin ? (this.#builderUrl ? `<div class="hc-card found">
-		<div class="line"><span><b>From the Device Builder</b> <span class="hc-quiet">${esc(this.#builderUrl)}${this.#builderUser ? ` · signed in as ${esc(this.#builderUser)}` : ''}</span></span>
+		<div class="line"><span><b>From the Device Builder</b> <span class="hc-quiet">${esc(this.#builderUrl)}${this.#builderUser ? ` · signed in as ${esc(this.#builderUser)}` : ''}</span>${this.#builderOpen ? ' <span class="hc-tag bad" title="Anyone on your network can open it, read every board\'s key and your Wi-Fi password, and install firmware. Give it a password: see the notice.">No password</span>' : ''}</span>
 			<span class="row"><button class="hc-pill" data-do="builder-refresh">Refresh</button><button class="hc-pill" data-do="builder-signin">${this.#builderUser ? 'Change sign-in' : 'Sign in'}</button><button class="hc-pill" data-do="builder-stop">Stop using it</button></span></div>
 		${this.#builderErr ? `<p class="err">${esc(this.#builderErr)}</p>` : ''}
 		${this.#builderSignIn ? `<div class="row hc-quiet">
@@ -389,7 +394,7 @@ class EspHomePage extends HTMLElement {
 			${x.added ? '<span class="hc-tag good">Added</span>' : `<button class="hc-pill" data-do="builder-add" data-i="${i}" ${x.encrypted ? '' : 'disabled'}>Add</button>`}
 		</div>`).join('')}
 		${this.#builderBoards && !this.#builderBoards.length && !this.#builderErr ? '<p class="hc-quiet">No boards in the Device Builder yet.</p>' : ''}
-	</div>` : `<div class="row hc-quiet"><input name="builder" placeholder="http://192.168.1.5:6052" aria-label="Device Builder address" style="${FIELD};min-width:240px">
+	</div>` : `<div class="row hc-quiet"><input name="builder" placeholder="http://192.168.1.5:6052" aria-label="Device Builder address" value="${esc(this.#builderHere)}" style="${FIELD};min-width:240px">
 		<input name="builder-user" placeholder="Username, if it has one" aria-label="Device Builder username" autocomplete="off" style="${FIELD}">
 		<input name="builder-pass" type="password" placeholder="Password" aria-label="Device Builder password" autocomplete="new-password" style="${FIELD}">
 		<button class="hc-pill" data-do="builder-use">Use ESPHome's Device Builder</button>

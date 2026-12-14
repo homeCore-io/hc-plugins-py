@@ -521,7 +521,8 @@ def test_the_device_builder_sign_in_is_kept_and_never_sent_back(make_plugin):
         with pytest.raises(BoardError, match="give the Device Builder's password"):
             p._set_builder({"url": url, "username": "admin"})
         got = p._set_builder({"url": url, "username": "admin", "password": "s3cret"})
-        assert got == {"builder_url": url, "builder_username": "admin"}
+        assert got == {"builder_url": url, "builder_username": "admin", "builder_open": False}
+        assert "builder_no_password" not in p.notices._notices
         assert p.store.builder_auth == ("admin", "s3cret")
         # Saved again from the page, which never has the password: it stays.
         p._set_builder({"url": url, "username": "admin", "password": ""})
@@ -763,3 +764,37 @@ def test_boards_start_anyway_when_homecore_says_no_time_zone(make_plugin, monkey
     rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
     p._submit(p._start_links([rec])).result(timeout=5)
     assert zones == [None]
+
+
+def test_a_device_builder_with_no_password_is_warned_about(make_plugin):
+    import threading as _t
+    from http.server import HTTPServer
+
+    from test_builder import Fake
+
+    srv = HTTPServer(("127.0.0.1", 0), Fake)
+    _t.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        p = make_plugin()
+        assert p._set_builder({"url": url})["builder_open"] is True
+        assert "builder_no_password" in p.notices._notices
+        assert p.on_action("boards", {})["builder_open"] is True
+        # Stopping using it takes the warning away.
+        p._set_builder({"url": ""})
+        assert "builder_no_password" not in p.notices._notices
+    finally:
+        srv.shutdown()
+
+
+def test_the_page_is_offered_a_device_builder_on_this_machine(make_plugin, monkeypatch):
+    from hc_esphome import builder
+
+    p = make_plugin()
+    asked = []
+    monkeypatch.setattr(builder, "local_builder", lambda: asked.append(1) or "http://127.0.0.1:6052")
+    assert p.on_action("boards", {})["builder_here"] == "http://127.0.0.1:6052"
+    p.on_action("boards", {})
+    assert asked == [1]  # looked for once a minute at most
+    p.store.set_builder("http://10.0.0.9:6052")
+    assert p.on_action("boards", {})["builder_here"] == ""

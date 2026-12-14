@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import base64
 import json
+import socket
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,6 +26,12 @@ from homecore_plugin_sdk import local_id
 from .boards import BoardError
 
 TIMEOUT_SECS = 8.0
+#: Where a Device Builder on the plugin's own machine answers: with the
+#: Python runtime and the Device Builder both on host networking (as
+#: compose.esphome.yml runs it), the plugin reaches it here.
+LOCAL_URL = "http://127.0.0.1:6052"
+#: How long to look for one there, when no Device Builder is set yet.
+LOCAL_PROBE_SECS = 1.5
 #: Resolving a configuration runs ESPHome's validator, which takes a while.
 CONFIG_TIMEOUT_SECS = 30.0
 
@@ -63,10 +71,50 @@ def _get(url: str, timeout: float, auth: Auth = None) -> object:
             raise BoardError("the Device Builder has a password; give its username and password") from err
         raise BoardError(f"the Device Builder answered {err.code}") from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
-        reason = getattr(err, "reason", err)
-        raise BoardError(f"couldn't reach the Device Builder: {reason}") from err
+        raise BoardError(_unreachable(url, getattr(err, "reason", err), timeout)) from err
     except ValueError as err:
         raise BoardError("that address answers, but not as an ESPHome Device Builder") from err
+
+
+def _unreachable(url: str, reason: object, timeout: float) -> str:
+    """Why the Device Builder couldn't be reached, and what to give instead,
+    said from where the plugin runs (often not the machine with the browser)."""
+    p = urllib.parse.urlparse(url)
+    where = p.netloc
+    here = socket.gethostname() or "the plugin's machine"
+    same = f"; if it runs on {here} itself, give {LOCAL_URL}"
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return (
+            f"the Device Builder's HTTPS certificate at {where} isn't one homeCore trusts (its own "
+            f"HTTPS front makes its own); give its plain address instead, http://<machine>:6052{same}"
+        )
+    if isinstance(reason, ssl.SSLError):
+        return f"{where} doesn't answer HTTPS; give http://{p.hostname}:{p.port or 6052} instead"
+    if isinstance(reason, ConnectionRefusedError):
+        return f"nothing answers at {where}, as seen from {here}, where the plugin runs{same}"
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason):
+        return (
+            f"{where} didn't answer within {timeout:g} seconds, as seen from {here}, where the "
+            f"plugin runs; check the address and that a firewall lets {here} reach it"
+        )
+    if isinstance(reason, socket.gaierror):
+        return f"{p.hostname} isn't a name {here} can look up; give the Device Builder's IP address"
+    return f"couldn't reach the Device Builder at {where} from {here}: {reason}"
+
+
+def has_password(url: str, timeout: float = TIMEOUT_SECS) -> bool | None:
+    """Whether the Device Builder asks for a password: None when it can't be
+    reached, or doesn't answer as a Device Builder."""
+    try:
+        data = _get(f"{check_url(url)}/devices", timeout)
+    except BoardError as err:
+        return True if "has a password" in str(err) or "too many tries" in str(err) else None
+    return False if isinstance(data, dict) and isinstance(data.get("configured"), list) else None
+
+
+def local_builder() -> str:
+    """LOCAL_URL when a Device Builder answers there, else ""."""
+    return LOCAL_URL if has_password(LOCAL_URL, LOCAL_PROBE_SECS) is not None else ""
 
 
 @dataclass
