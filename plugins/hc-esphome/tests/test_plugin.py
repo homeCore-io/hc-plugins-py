@@ -136,6 +136,15 @@ def connect(plugin, rec, client):
     return link
 
 
+def settle(plugin):
+    """Wait for what was handed to the plugin's event loop to have run."""
+
+    async def nothing():
+        pass
+
+    plugin._submit(nothing()).result(timeout=5)
+
+
 def test_a_board_connects_and_its_devices_follow(make_plugin):
     p = make_plugin()
     rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
@@ -221,6 +230,7 @@ def test_a_broker_reconnect_does_not_mark_an_offline_board_online(make_plugin):
     p.sent.clear()
     p._started = True
     p.on_connect()
+    settle(p)
     said = dict(p.published("availability"))
     assert set(said) == {"atom-a", "atom-a_light_led", "atom-a_switch_relay"}
     assert set(said.values()) == {"offline"}
@@ -409,6 +419,7 @@ def test_a_broker_reconnect_keeps_what_homecore_holds(make_plugin):
     p.sent.clear()
     p._started = True
     p.on_connect()
+    settle(p)
     # A device homeCore already has: no whole state, which would replace
     # what homeCore holds (the last event, which the board never says again).
     assert p.published("state") == []
@@ -505,3 +516,14 @@ def test_the_device_builder_sign_in_is_kept_and_never_sent_back(make_plugin):
         assert p.store.builder_auth is None and p.store.builder_url == ""
     finally:
         srv.shutdown()
+
+
+def test_a_board_cannot_be_moved_onto_another_boards_address(make_plugin):
+    p = make_plugin()
+    a = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    p.store.add("10.0.0.6", 6053, KEY, node="atom-b")
+    with pytest.raises(BoardError, match="another board"):
+        p._update_board({"id": a.id, "host": "10.0.0.6"}, Ctx())
+    with pytest.raises(BoardError, match="mDNS"):
+        p._update_board({"id": a.id, "host": "atom-a.local"}, Ctx())
+    assert p.store.get(a.id).host == "10.0.0.5"

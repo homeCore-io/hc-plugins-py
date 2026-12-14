@@ -155,9 +155,13 @@ _CONVERT: dict[str, dict[str, Callable[[float], float]]] = {
     "power_w": {"W": lambda v: v, "kW": lambda v: v * 1000},
     "energy_kwh": {"kWh": lambda v: v, "Wh": lambda v: v / 1000, "MWh": lambda v: v * 1000},
     "pressure": {"hPa": lambda v: v, "mbar": lambda v: v, "Pa": lambda v: v / 100,
-                 "kPa": lambda v: v * 10, "inHg": lambda v: v * 33.8639},
+                 "kPa": lambda v: v * 10, "cbar": lambda v: v * 10, "bar": lambda v: v * 1000,
+                 "inHg": lambda v: v * 33.8639, "mmHg": lambda v: v * 1.333224,
+                 "psi": lambda v: v * 68.94757},
     "current_a": {"A": lambda v: v, "mA": lambda v: v / 1000},
     "voltage": {"V": lambda v: v, "mV": lambda v: v / 1000},
+    "wind_speed": {"m/s": lambda v: v, "km/h": lambda v: v / 3.6, "mph": lambda v: v * 0.44704,
+                   "kn": lambda v: v * 0.514444, "ft/s": lambda v: v * 0.3048},
 }  # fmt: skip
 
 _TERM_UNIT = {
@@ -173,6 +177,22 @@ _TERM_UNIT = {
     "co2": "ppm",
     "wind_speed": "m/s",
 }
+
+#: Other spellings of a shared reading's own unit.
+_SAME_UNIT = {"illuminance": {"lx"}}
+
+
+def _unit_fits(term: str, unit: str | None) -> bool:
+    """Whether a reading in *unit* can take *term*'s shared name: its unit is
+    the term's own, or one :data:`_CONVERT` turns into it. Wind in Beaufort or
+    a pressure in an unlisted unit keeps the entity's own name and unit rather
+    than be labelled with the wrong one."""
+    if term == "rssi":
+        return unit == "dBm"  # a signal_strength in % is something else
+    if not unit or unit == _TERM_UNIT.get(term) or unit in _SAME_UNIT.get(term, ()):
+        return True
+    return unit in _CONVERT.get(term, {})
+
 
 _HVAC_MODE = {
     ClimateMode.OFF: "off",
@@ -357,7 +377,7 @@ def build_board(info: DeviceInfo, entities: list[EntityInfo], title: str | None 
         cat = e.entity_category
         if domain == "sensor":
             term = SENSOR_TERMS.get(e.device_class)
-            if term == "rssi" and e.unit_of_measurement != "dBm":
+            if term is not None and not _unit_fits(term, e.unit_of_measurement):
                 term = None
             # A diagnostic reading (the chip's own temperature) keeps its own
             # name: `temperature` is the temperature *here*. One about the
@@ -813,12 +833,22 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
             text = str(value)
             if not e.min_length <= len(text) <= e.max_length:
                 raise CommandError(f"{name} must be {e.min_length}–{e.max_length} characters")
-            if e.pattern and not re.fullmatch(e.pattern, text):
+            if e.pattern and not _matches(e.pattern, text):
                 raise CommandError(f"{name} doesn't match the board's pattern {e.pattern}")
             calls.append(Call("text_command", {**_ref(e), "state": text}))
     if not calls:
         raise CommandError("nothing to do")
     return calls
+
+
+def _matches(pattern: str, text: str) -> bool:
+    """Whether *text* fits a text entity's pattern. The pattern is the board's
+    (a JavaScript regex for its web page); one Python can't read is left to
+    the board, which checks it again, rather than refuse every value."""
+    try:
+        return re.fullmatch(pattern, text) is not None
+    except re.error:
+        return True
 
 
 def _ref(e: EntityInfo) -> dict[str, int]:

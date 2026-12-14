@@ -439,10 +439,17 @@ class EspHomePlugin(PluginBase):
 
     def on_connect(self) -> None:
         if self._started:
-            # A reconnect to the broker: say the boards' devices again.
-            for link in list(self.links.values()):
-                if link.board is not None:
-                    self.declare(link)
+            # A reconnect to the broker: say the boards' devices again, on the
+            # boards' own thread, where a board reconnecting declares them
+            # too (both change the link's device list and the store).
+            assert self._loop is not None
+
+            def again() -> None:
+                for link in list(self.links.values()):
+                    if link.board is not None:
+                        self.declare(link)
+
+            self._loop.call_soon_threadsafe(again)
             return
         self._started = True
         data = data_dir_for(self._bootstrap_config_path, self.PLUGIN_ID)
@@ -455,6 +462,10 @@ class EspHomePlugin(PluginBase):
         threading.Thread(target=self._loop.run_forever, name="esphome", daemon=True).start()
         for rec in self.store.all():
             self._submit(self._start_link(rec)).add_done_callback(self._started_link)
+        if not self.store.all():
+            # No boards to wait for: say so now, over an "offline" kept from
+            # the last stop.
+            self.publish_plugin_status("active")
         self.refresh_notices()
         # The first notices wait out the grace period; look again after it.
         self._loop.call_soon_threadsafe(self._loop.call_later, NOTICE_GRACE_SECS + 1, self.refresh_notices)
@@ -756,6 +767,19 @@ class EspHomePlugin(PluginBase):
         port = check_port(params["port"]) if params.get("port") else rec.port
         key = check_key(params["key"]) if params.get("key") else rec.key
         name = params.get("name")
+        if (host, port) != (rec.host, rec.port):
+            if host.endswith(".local") and not self.store.discovery:
+                raise BoardError(
+                    f"{host} needs mDNS to find, and finding boards on the network is off; "
+                    "give the board's IP address (a fixed one, from your router, is best)"
+                )
+            other = next(
+                (b for b in self.store.all() if b.id != rec.id and (b.host, b.port) == (host, port)), None
+            )
+            if other is not None:
+                raise BoardError(
+                    f"{host}:{port} is another board here, {other.name or other.node or other.id}"
+                )
         reconnect = (host, port, key) != (rec.host, rec.port, rec.key)
         if reconnect:
             ctx.progress(percent=20, message=f"Trying {host}:{port}")
