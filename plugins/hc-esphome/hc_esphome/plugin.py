@@ -23,6 +23,7 @@ announcements. Boards added by address never use mDNS.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import sys
@@ -86,6 +87,10 @@ DISCOVER_SECS = 5.0
 #: for the plugin starting up, a reboot or a firmware update (OTA) to finish
 #: without crying wolf. The page shows the board's state at once regardless.
 NOTICE_GRACE_SECS = 90.0
+#: How long the boards wait at start for homeCore's time zone, which a board
+#: is given when it connects. It comes retained, just after the plugin's
+#: connect; a homeCore too old to say it costs this much.
+TIME_ZONE_WAIT_SECS = 2.0
 SERVICE = "_esphomelib._tcp.local."
 DOCS = "https://homecore.io/docs/plugins/esphome"
 
@@ -311,6 +316,8 @@ class BoardLink:
         self.sent: dict[tuple[str, str | None], str] = {}
         #: The last homeassistant.action it asked for and may not run.
         self.refused = ""
+        #: The time zone its connection gives the board.
+        self.time_zone: str | None = None
 
     def public(self) -> dict:
         out = self.record.public()
@@ -326,8 +333,10 @@ class BoardLink:
 
     async def start(self) -> None:
         r = self.record
+        self.time_zone = self.plugin.time_zone
         self.client = APIClient(r.host, r.port, None, noise_psk=r.key, client_info=CLIENT_INFO,
-                                expected_name=r.node or None, keepalive=float(self.plugin.settings.keepalive_secs))  # fmt: skip
+                                expected_name=r.node or None, keepalive=float(self.plugin.settings.keepalive_secs),
+                                timezone=self.plugin.time_zone)  # fmt: skip
         self.logic = ReconnectLogic(
             client=self.client,
             on_connect=self._on_connect,
@@ -542,6 +551,7 @@ class EspHomePlugin(PluginBase):
         self._dev_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started = False
+        self._time_zone_heard: asyncio.Event = asyncio.Event()
         #: What boards' homeassistant sensors follow: homeCore device id →
         #: its attributes as last heard (once known); and the ids followed.
         self._followed: dict[str, dict] = {}
@@ -573,8 +583,8 @@ class EspHomePlugin(PluginBase):
         self.enable_management(version=__version__, capabilities=capabilities())
         self._loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop.run_forever, name="esphome", daemon=True).start()
-        for rec in self.store.all():
-            self._submit(self._start_link(rec)).add_done_callback(self._started_link)
+        self._time_zone_heard = asyncio.Event()
+        self._submit(self._start_links(self.store.all()))
         # Running, whatever the boards are doing (an unplugged one is the
         # board's notice, not the plugin's status); over an "offline" kept
         # from the last stop.
@@ -583,11 +593,39 @@ class EspHomePlugin(PluginBase):
         # The first notices wait out the grace period; look again after it.
         self._loop.call_soon_threadsafe(self._loop.call_later, NOTICE_GRACE_SECS + 1, self.refresh_notices)
 
-    def _started_link(self, fut: Future) -> None:
-        err = fut.exception()
-        if err is not None:
-            logger.error("Starting a board's connection failed: %s", str(err) or type(err).__name__,
-                         exc_info=err)  # fmt: skip
+    async def _start_links(self, recs: list[BoardRecord]) -> None:
+        """Connect the boards, once homeCore's time zone is known: a board
+        that keeps time (time: platform: homeassistant) is given the zone
+        when it connects."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(TIME_ZONE_WAIT_SECS):
+                await self._time_zone_heard.wait()
+        for rec in recs:
+            try:
+                await self._start_link(rec)
+            except Exception:
+                logger.exception("Starting board %s's connection failed", rec.node or rec.id)
+
+    def on_time_zone(self, name: str) -> None:
+        loop = self._loop
+        if loop is None:
+            return
+        if not self._time_zone_heard.is_set():
+            loop.call_soon_threadsafe(self._time_zone_heard.set)
+            if not self.links:
+                return  # the boards start with it
+        # The zone changed, or came after the boards started: a board takes
+        # it when it connects, so they connect again.
+        logger.info("Time zone %s: reconnecting the boards to give it to them", name)
+        self._submit(self._restart_links())
+
+    async def _restart_links(self) -> None:
+        for board_id, old in list(self.links.items()):
+            if old.time_zone == self.time_zone:
+                continue
+            await old.stop()
+            if self.links.get(board_id) is old:
+                await self._start_link(old.record)
 
     def on_stop(self) -> None:
         if self._loop is None:

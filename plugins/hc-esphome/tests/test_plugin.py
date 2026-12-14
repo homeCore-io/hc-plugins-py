@@ -219,7 +219,7 @@ def test_a_failure_while_connecting_is_retried_by_the_real_reconnect_logic(make_
                 raise TimeoutAPIError("Timeout waiting for ListEntitiesDoneResponse")
             return INFO, entities(), []
 
-        def subscribe_states(self, cb):
+        def subscribe_home_assistant_states_and_services(self, **callbacks):
             pass
 
         async def disconnect(self, force=False):
@@ -720,3 +720,46 @@ def test_removing_a_board_stops_following_what_it_read(make_plugin, monkeypatch)
     p._remove_board(rec.id)
     settle(p)
     assert p._following == set() and p._followed == {}
+
+
+def test_boards_connect_with_homecores_time_zone(make_plugin, monkeypatch):
+    p = make_plugin()
+    zones = []
+
+    async def record(self):
+        self.time_zone = self.plugin.time_zone
+        zones.append(self.time_zone)
+
+    async def nothing(self):
+        pass
+
+    monkeypatch.setattr(BoardLink, "start", record)
+    monkeypatch.setattr(BoardLink, "stop", nothing)
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    started = p._submit(p._start_links([rec]))
+    # The zone comes just after the plugin connects; the boards wait for it.
+    p._time_zone = "America/Chicago"
+    p.on_time_zone("America/Chicago")
+    started.result(timeout=5)
+    assert zones == ["America/Chicago"]
+
+    # Changed later: the boards connect again to be given it.
+    p._time_zone = "Europe/Berlin"
+    p.on_time_zone("Europe/Berlin")
+    until(lambda: zones == ["America/Chicago", "Europe/Berlin"], p)
+
+
+def test_boards_start_anyway_when_homecore_says_no_time_zone(make_plugin, monkeypatch):
+    import hc_esphome.plugin as plugin_mod
+
+    p = make_plugin()
+    zones = []
+
+    async def record(self):
+        zones.append(self.plugin.time_zone)
+
+    monkeypatch.setattr(BoardLink, "start", record)
+    monkeypatch.setattr(plugin_mod, "TIME_ZONE_WAIT_SECS", 0.05)
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    p._submit(p._start_links([rec])).result(timeout=5)
+    assert zones == [None]
