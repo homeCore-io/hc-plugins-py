@@ -57,6 +57,11 @@ class StoreDoc:
     discovery: bool = False
     #: The ESPHome Device Builder to read boards and keys from; empty for none.
     builder_url: str = ""
+    #: The Device Builder's sign-in, when it has a password (ESPHOME_USERNAME
+    #: and ESPHOME_PASSWORD). Kept here beside the boards' keys, in a file only
+    #: the plugin reads; the password is never sent back to the app.
+    builder_username: str = ""
+    builder_password: str = ""
 
 
 def check_key(key: str) -> str:
@@ -114,6 +119,8 @@ class BoardStore:
             boards=boards,
             discovery=bool(raw.get("discovery", False)),
             builder_url=str(raw.get("builder_url") or ""),
+            builder_username=str(raw.get("builder_username") or ""),
+            builder_password=str(raw.get("builder_password") or ""),
         )
 
     def _save(self) -> None:
@@ -122,6 +129,8 @@ class BoardStore:
             "boards": [asdict(b) for b in self._doc.boards],
             "discovery": self._doc.discovery,
             "builder_url": self._doc.builder_url,
+            "builder_username": self._doc.builder_username,
+            "builder_password": self._doc.builder_password,
         }
         fd, tmp = tempfile.mkstemp(prefix=".boards.", dir=os.path.dirname(self.path) or ".")
         try:
@@ -164,9 +173,23 @@ class BoardStore:
         with self._lock:
             return self._doc.builder_url
 
-    def set_builder_url(self, url: str) -> None:
+    @property
+    def builder_username(self) -> str:
+        with self._lock:
+            return self._doc.builder_username
+
+    @property
+    def builder_auth(self) -> tuple[str, str] | None:
+        """The Device Builder's username and password, or None for none."""
+        with self._lock:
+            d = self._doc
+            return (d.builder_username, d.builder_password) if d.builder_username else None
+
+    def set_builder(self, url: str, username: str = "", password: str = "") -> None:
         with self._lock:
             self._doc.builder_url = url
+            self._doc.builder_username = username if url else ""
+            self._doc.builder_password = password if url and username else ""
             self._save()
 
     def add(self, host: str, port: int, key: str, name: str = "", node: str = "") -> BoardRecord:

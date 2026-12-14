@@ -12,6 +12,7 @@ and never logged, stored or handed on.
 
 from __future__ import annotations
 
+import base64
 import json
 import urllib.error
 import urllib.parse
@@ -35,14 +36,31 @@ def check_url(url: str) -> str:
     return url
 
 
-def _get(url: str, timeout: float) -> object:
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+#: A Device Builder's username and password, or None when it has no password.
+Auth = tuple[str, str] | None
+
+
+def _get(url: str, timeout: float, auth: Auth = None) -> object:
+    headers = {"Accept": "application/json"}
+    if auth:
+        # The Device Builder takes Basic on its REST routes (and limits wrong
+        # tries per address), so no session is needed.
+        pair = f"{auth[0]}:{auth[1]}".encode()
+        headers["Authorization"] = "Basic " + base64.b64encode(pair).decode("ascii")
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         if err.code in (401, 403):
-            raise BoardError("the Device Builder wants a password; homeCore can't sign in to it yet") from err
+            said = err.read(200).decode("utf-8", "replace") if err.fp else ""
+            if "Too many" in said:
+                raise BoardError(
+                    "the Device Builder refused too many tries; wait a minute and try again"
+                ) from err
+            if auth:
+                raise BoardError("the Device Builder refused that username or password") from err
+            raise BoardError("the Device Builder has a password; give its username and password") from err
         raise BoardError(f"the Device Builder answered {err.code}") from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
         reason = getattr(err, "reason", err)
@@ -71,8 +89,8 @@ class BuilderBoard:
         }
 
 
-def list_boards(url: str) -> list[BuilderBoard]:
-    data = _get(f"{check_url(url)}/devices", TIMEOUT_SECS)
+def list_boards(url: str, auth: Auth = None) -> list[BuilderBoard]:
+    data = _get(f"{check_url(url)}/devices", TIMEOUT_SECS, auth)
     if not isinstance(data, dict) or not isinstance(data.get("configured"), list):
         raise BoardError("that address answers, but not as an ESPHome Device Builder")
     out = []
@@ -103,12 +121,12 @@ class BuilderKey:
     address: str
 
 
-def fetch_key(url: str, configuration: str) -> BuilderKey:
+def fetch_key(url: str, configuration: str, auth: Auth = None) -> BuilderKey:
     """A board's API key and port from its resolved configuration."""
     if not configuration or "/" in configuration or not configuration.endswith((".yaml", ".yml")):
         raise BoardError("that isn't one of the Device Builder's boards")
     q = urllib.parse.urlencode({"configuration": configuration})
-    data = _get(f"{check_url(url)}/json-config?{q}", CONFIG_TIMEOUT_SECS)
+    data = _get(f"{check_url(url)}/json-config?{q}", CONFIG_TIMEOUT_SECS, auth)
     if not isinstance(data, dict):
         raise BoardError("the Device Builder couldn't read that board's configuration")
     api = data.get("api") or {}

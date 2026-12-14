@@ -175,7 +175,17 @@ def capabilities() -> Capabilities:
                     "Where ESPHome's Device Builder is, to add its boards without copying keys. "
                     "Empty to stop using one."
                 ),
-                params={"type": "object", "properties": {"url": {"type": "string"}}},
+                params={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        # Only when it has a password (ESPHOME_USERNAME and
+                        # ESPHOME_PASSWORD). An empty password keeps the one
+                        # saved for the same address and username.
+                        "username": {"type": "string", "maxLength": 128},
+                        "password": {"type": "string", "maxLength": 256},
+                    },
+                },
                 stream=True,
                 requires_role=RequiresRole.ADMIN,
                 timeout_ms=15_000,
@@ -599,7 +609,8 @@ class EspHomePlugin(PluginBase):
             if action == "boards":
                 return {"boards": [link.public() for link in list(self.links.values())],
                         "discovery": self.store.discovery, "docs": DOCS,
-                        "builder_url": self.store.builder_url}  # fmt: skip
+                        "builder_url": self.store.builder_url,
+                        "builder_username": self.store.builder_username}  # fmt: skip
             if action == "add_board":
                 self._add_board(params, ctx)
                 return None
@@ -615,7 +626,7 @@ class EspHomePlugin(PluginBase):
                 self._discover(ctx)
                 return None
             if action == "set_builder":
-                return self._answer(ctx, self._set_builder(str(params.get("url") or "")))
+                return self._answer(ctx, self._set_builder(params))
             if action == "builder_boards":
                 return self._answer(ctx, self._builder_boards())
             if action == "add_from_builder":
@@ -679,13 +690,22 @@ class EspHomePlugin(PluginBase):
         self.refresh_notices()
         ctx.complete({"board": rec.public(), "board_name": info.friendly_name or info.name})
 
-    def _set_builder(self, url: str) -> dict:
+    def _set_builder(self, params: dict) -> dict:
         assert self.store is not None
-        if url.strip():
+        url = str(params.get("url") or "").strip()
+        username = str(params.get("username") or "").strip()
+        password = str(params.get("password") or "")
+        if url:
             url = builder.check_url(url)
-            builder.list_boards(url)  # it answers, as a Device Builder
-        self.store.set_builder_url(url.strip() and url)
-        return {"builder_url": self.store.builder_url}
+            saved = self.store.builder_auth
+            if username and not password and saved and saved[0] == username and self.store.builder_url == url:
+                password = saved[1]  # unchanged: the app never has it to send back
+            if username and not password:
+                raise BoardError("give the Device Builder's password with its username")
+            # It answers, as a Device Builder, and takes this sign-in.
+            builder.list_boards(url, (username, password) if username else None)
+        self.store.set_builder(url, username, password)
+        return {"builder_url": self.store.builder_url, "builder_username": self.store.builder_username}
 
     def _builder_boards(self) -> dict:
         assert self.store is not None
@@ -694,7 +714,7 @@ class EspHomePlugin(PluginBase):
             return {"boards": [], "builder_url": ""}
         known = {r.node for r in self.store.all() if r.node}
         out = []
-        for b in builder.list_boards(url):
+        for b in builder.list_boards(url, self.store.builder_auth):
             item = b.public()
             item["added"] = b.node in known
             out.append(item)
@@ -709,10 +729,11 @@ class EspHomePlugin(PluginBase):
             raise BoardError("no Device Builder is set up here")
         conf = str(params.get("configuration") or "")
         ctx.progress(percent=5, message="Reading the board's key from the Device Builder")
-        found = {b.configuration: b for b in builder.list_boards(url)}.get(conf)
+        auth = self.store.builder_auth
+        found = {b.configuration: b for b in builder.list_boards(url, auth)}.get(conf)
         if found is None:
             raise BoardError("the Device Builder has no such board")
-        got = builder.fetch_key(url, conf)
+        got = builder.fetch_key(url, conf, auth)
         host = str(params.get("host") or "").strip() or found.ip or got.address or found.address
         if not host:
             raise BoardError("give the board's address")

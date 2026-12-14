@@ -21,7 +21,7 @@ from aioesphomeapi import (
 )
 from aioesphomeapi.core import ConnectionNotEstablishedAPIError, TimeoutAPIError
 
-from hc_esphome.boards import BoardStore
+from hc_esphome.boards import BoardError, BoardStore
 from hc_esphome.plugin import BoardLink, EspHomePlugin
 
 KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
@@ -475,3 +475,33 @@ def test_names_saved_before_this_version_remove_nothing(make_plugin):
     connect(p2, p2.store.get(rec.id), FakeClient())
     assert p2.published("state/partial") == []
     assert p2.store.get(rec.id).keys  # and they're saved from now on
+
+
+def test_the_device_builder_sign_in_is_kept_and_never_sent_back(make_plugin):
+    import threading as _t
+    from http.server import HTTPServer
+
+    from test_builder import Locked
+
+    Locked.tries = 0
+    srv = HTTPServer(("127.0.0.1", 0), Locked)
+    _t.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        p = make_plugin()
+        with pytest.raises(BoardError, match="give the Device Builder's password"):
+            p._set_builder({"url": url, "username": "admin"})
+        got = p._set_builder({"url": url, "username": "admin", "password": "s3cret"})
+        assert got == {"builder_url": url, "builder_username": "admin"}
+        assert p.store.builder_auth == ("admin", "s3cret")
+        # Saved again from the page, which never has the password: it stays.
+        p._set_builder({"url": url, "username": "admin", "password": ""})
+        assert p.store.builder_auth == ("admin", "s3cret")
+        assert [b["node"] for b in p._builder_boards()["boards"]] == ["atom-a"]
+        boards = p.on_action("boards", {})
+        assert boards["builder_username"] == "admin" and "s3cret" not in json.dumps(boards)
+        # Stopping forgets the sign-in too.
+        p._set_builder({"url": ""})
+        assert p.store.builder_auth is None and p.store.builder_url == ""
+    finally:
+        srv.shutdown()
