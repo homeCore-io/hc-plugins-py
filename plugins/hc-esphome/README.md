@@ -11,6 +11,13 @@ User docs: https://homecore.io/docs/plugins/esphome
   leave it).
 - `hc_esphome/plugin.py`: the plugin: one kept-open connection per board
   (`ReconnectLogic`, mDNS wake off), actions for the page, notices.
+- `hc_esphome/builder.py`: ESPHome's Device Builder: its boards and keys
+  (REST), and building and installing firmware over its `/compile` and
+  `/upload` WebSockets (the routes Home Assistant uses; a small client here,
+  no extra dependency).
+- `hc_esphome/firmware.py`: a board's firmware status, attributes and alerts.
+- `hc_esphome/bridge.py`: what a board's YAML asks of homeCore (actions,
+  events, followed values).
 - `ui/`: the plugin's page (plain JS, no build).
 - `examples/`: two AtomS3 Lite boards for testing (`atom-a`: real LED and
   button; `atom-b`: one of each entity type). Fill `secrets.yaml` from

@@ -130,8 +130,11 @@ class Recorder(EspHomePlugin):
 
 
 @pytest.fixture
-def make_plugin(tmp_path):
+def make_plugin(tmp_path, monkeypatch):
     made = []
+    # Asking the Device Builder in the background goes to the network: a
+    # test asks it itself (_refresh_builder) with a stand-in.
+    monkeypatch.setattr(EspHomePlugin, "_ask_builder_soon", lambda self: None)
 
     def make():
         p = Recorder(str(tmp_path))
@@ -798,3 +801,173 @@ def test_the_page_is_offered_a_device_builder_on_this_machine(make_plugin, monke
     assert asked == [1]  # looked for once a minute at most
     p.store.set_builder("http://10.0.0.9:6052")
     assert p.on_action("boards", {})["builder_here"] == ""
+
+
+# ── firmware, through the Device Builder ────────────────────────────────
+
+
+def builder_board(**kw):
+    from hc_esphome.builder import BuilderBoard
+
+    base = {"configuration": "atom-a.yaml", "node": "atom-a", "name": "Atom A", "address": "atom-a.local",
+            "ip": "", "encrypted": True, "changed": False, "outdated": True, "esphome": "2026.12.0",
+            "deployed": "2026.11.3"}  # fmt: skip
+    return BuilderBoard(**{**base, **kw})
+
+
+def alerts_of(p, local="atom-a"):
+    said = [json.loads(x) for d, x in p.published("alerts") if d == local]
+    return [a["topic"] for a in said[-1]] if said else None
+
+
+def firmware_board(make_plugin, monkeypatch, **kw):
+    from hc_esphome import builder
+
+    p = make_plugin()
+    p.store.set_builder("http://builder.test:6052")
+    rec = p.store.add("10.0.0.5", 6053, KEY, node="atom-a")
+    link = connect(p, rec, FakeClient())
+    monkeypatch.setattr(builder, "list_boards", lambda url, auth=None: [builder_board(**kw)])
+    p._refresh_builder()
+    settle(p)
+    return p, rec, link
+
+
+def test_a_board_in_the_device_builder_gets_its_firmware(make_plugin, monkeypatch):
+    p, _rec, _link = firmware_board(make_plugin, monkeypatch)
+    schema = json.loads([x for d, x in p.published("schema") if d == "atom-a"][-1])
+    assert {"firmware_latest", "firmware_update_available", "firmware_status", "firmware_changed"} <= set(
+        schema["attributes"]
+    )
+    assert "install_firmware" in [a["id"] for a in schema["actions"]]
+    latest = {}
+    for d, x in p.published("state/partial"):
+        if d == "atom-a":
+            latest.update(json.loads(x))
+    assert latest["firmware_latest"] == "2026.12.0" and latest["firmware_update_available"] is True
+    assert latest["firmware_status"] == "available"
+    assert alerts_of(p) == ["firmware_update"]
+    # It says what it runs, for the System page.
+    regs = [json.loads(x) for t, x in p.sent if t.endswith("/register")]
+    assert any(r.get("sw_version") == "2026.11.3" for r in regs if r["device_id"] == "esphome.atom-a")
+    assert any(r.get("parent_device_id") == "esphome.atom-a" for r in regs
+               if r["device_id"] == "esphome.atom-a_switch_relay")  # fmt: skip
+    assert p.on_action("boards", {})["boards"][0]["firmware"]["status"] == "available"
+
+
+def test_a_board_whose_yaml_changed_says_so(make_plugin, monkeypatch):
+    p, _rec, link = firmware_board(make_plugin, monkeypatch, outdated=False, changed=True)
+    assert link.firmware.values()["firmware_status"] == "changed"
+    assert link.firmware.values()["firmware_changed"] is True
+    assert alerts_of(p) == []  # news only for a newer ESPHome
+
+
+def test_a_board_out_of_the_device_builder_loses_its_firmware(make_plugin, monkeypatch):
+    from hc_esphome import builder
+
+    p, _rec, _link = firmware_board(make_plugin, monkeypatch)
+    monkeypatch.setattr(builder, "list_boards", lambda url, auth=None: [])
+    p._refresh_builder()
+    settle(p)
+    schema = json.loads([x for d, x in p.published("schema") if d == "atom-a"][-1])
+    assert "firmware_status" not in schema["attributes"]
+    assert "install_firmware" not in [a.get("id") for a in schema.get("actions", [])]
+    removed = json.loads([x for d, x in p.published("state/partial") if d == "atom-a"][-1])
+    assert "firmware_status" in json.dumps(removed)
+    assert alerts_of(p) == []
+
+
+def test_a_device_builder_that_cant_be_reached_keeps_what_it_said(make_plugin, monkeypatch):
+    from hc_esphome import builder
+
+    p, _rec, link = firmware_board(make_plugin, monkeypatch)
+
+    def down(url, auth=None):
+        raise BoardError("nothing answers")
+
+    monkeypatch.setattr(builder, "list_boards", down)
+    p._refresh_builder()
+    settle(p)
+    assert link.firmware.builder is not None
+
+
+def installing(p, monkeypatch, codes=(0, 0), comes_back=True):
+    from dataclasses import replace
+
+    from hc_esphome import builder, plugin
+
+    ran = []
+
+    def run_job(url, auth, job, configuration, on_line, port=""):
+        ran.append((job, configuration, port))
+        on_line(f"INFO {job} 50%")
+        if job == "upload" and comes_back and codes[1] == 0:
+            # The board restarts and connects again; on the same build it may
+            # look no different.
+            link = p.links[next(iter(p.links))]
+            link.info = replace(link.info, esphome_version="2026.12.0")
+            link.connects += 1
+        return codes[0] if job == "compile" else codes[1]
+
+    monkeypatch.setattr(builder, "run_job", run_job)
+    monkeypatch.setattr(plugin, "INSTALL_BACK_SECS", 1.5)
+    return ran
+
+
+def test_firmware_is_built_and_installed(make_plugin, monkeypatch):
+    p, rec, link = firmware_board(make_plugin, monkeypatch)
+    ran = installing(p, monkeypatch)
+    ctx = Ctx()
+    p.on_action("install_firmware", {"id": rec.id}, ctx)
+    assert ran == [("compile", "atom-a.yaml", ""), ("upload", "atom-a.yaml", "10.0.0.5")]
+    assert ctx.events[-1] == ("complete", {"board": rec.id, "esphome_version": "2026.12.0"})
+    assert any(k == "progress" and "Building atom-a.yaml" in e["message"] for k, e in ctx.events)
+    settle(p)
+    assert link.firmware.state is None
+    said = [json.loads(x) for d, x in p.published("alerts") if d == "atom-a"]
+    assert ["firmware_updating", "firmware_update"] in [[a["topic"] for a in s] for s in said]
+
+
+def test_a_failed_build_is_said_and_alerted(make_plugin, monkeypatch):
+    p, rec, link = firmware_board(make_plugin, monkeypatch)
+    ran = installing(p, monkeypatch, codes=(1, 0))
+    ctx = Ctx()
+    p.on_action("install_firmware", {"id": rec.id}, ctx)
+    assert [r[0] for r in ran] == ["compile"]
+    assert ctx.events[-1][0] == "error" and "the build failed: INFO compile 50%" in ctx.events[-1][1]
+    settle(p)
+    assert link.firmware.state == "failed"
+    assert link.firmware.values()["firmware_status"] == "failed"
+    assert "firmware_update_failed" in alerts_of(p)
+
+
+def test_a_board_that_doesnt_come_back_failed(make_plugin, monkeypatch):
+    p, rec, _link = firmware_board(make_plugin, monkeypatch)
+    installing(p, monkeypatch, comes_back=False)
+    ctx = Ctx()
+    p.on_action("install_firmware", {"id": rec.id}, ctx)
+    assert "didn't come back" in ctx.events[-1][1]
+
+
+def test_the_device_action_installs_in_the_background(make_plugin, monkeypatch):
+    import time
+
+    p, _rec, link = firmware_board(make_plugin, monkeypatch)
+    ran = installing(p, monkeypatch)
+    p.on_command("esphome.atom-a", {"action": "install_firmware", "version": "2026.12.0"})
+    said = [json.loads(x) for d, x in p.published("cmd/result") if d == "atom-a"]
+    assert said[-1]["ok"] is True
+    for _ in range(50):
+        if len(ran) == 2 and link.firmware.state is None:
+            break
+        time.sleep(0.05)
+    assert len(ran) == 2 and link.firmware.state is None
+
+
+def test_a_board_not_in_the_device_builder_cant_install(make_plugin, monkeypatch):
+    p, rec, _link = firmware_board(make_plugin, monkeypatch, node="other")
+    p.on_command("esphome.atom-a", {"action": "install_firmware"})
+    said = json.loads([x for d, x in p.published("cmd/result") if d == "atom-a"][-1])
+    assert said["ok"] is False and "Device Builder" in said["message"]
+    with pytest.raises(BoardError, match="doesn't have this board"):
+        p.install_firmware(rec.id, None)

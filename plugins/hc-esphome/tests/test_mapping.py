@@ -357,7 +357,7 @@ def test_the_boards_own_actions_are_actions_on_its_device():
     ]  # fmt: skip
     b = build_board(INFO, entities(), services=svcs)
     acts = {a["id"]: a for a in b.board.actions}
-    assert acts["run_play_rtttl"]["label"] == "Play rtttl"
+    assert acts["run_play_rtttl"]["label"] == "Play RTTTL"
     assert acts["run_play_rtttl"]["params"] == [
         {"name": "song", "kind": "string", "label": "Song", "required": True}
     ]
@@ -376,3 +376,63 @@ def test_the_boards_own_actions_are_actions_on_its_device():
         command_calls(b.board, {"action": "run_set_level", "level": 2.5})
     with pytest.raises(CommandError, match="takes no"):
         command_calls(b.board, {"action": "run_play_rtttl", "song": "x", "volume": 3})
+
+
+def test_action_labels_keep_their_acronyms():
+    from hc_esphome.mapping import _sentence
+
+    assert _sentence("flash_led") == "Flash LED"
+    assert _sentence("set_wifi_power") == "Set Wi-Fi power"
+    assert _sentence("send_ir_code") == "Send IR code"
+    assert _sentence("play_rtttl") == "Play RTTTL"
+    # Words with capitals of their own are left as written.
+    assert _sentence("toggle_RGBww_mode") == "Toggle RGBww mode"
+    assert _sentence("led") == "LED"
+    assert _sentence("") == ""
+
+
+def test_an_update_entity_is_firmware_on_the_boards_device():
+    from aioesphomeapi import UpdateCommand, UpdateInfo, UpdateState
+
+    upd = UpdateInfo(object_id="firmware", key=40, name="Firmware")
+    b = build_board(INFO, [upd])
+    a = b.board.attributes
+    assert {"firmware_installed", "firmware_newest", "firmware_available", "firmware_progress"} <= set(a)
+    assert a["firmware_newest"]["display_name"] == "Firmware: newest"
+    assert all(a[k]["category"] == "diagnostic" for k in a)
+    acts = {x["id"]: x for x in b.board.actions}
+    # Not install_firmware, which is the Device Builder's.
+    assert set(acts) == {"install_firmware_update", "check_firmware_update"}
+    assert "confirm" in acts["install_firmware_update"]
+
+    busy = UpdateState(key=40, current_version="2026.11.0", latest_version="2026.12.0",
+                       in_progress=True, has_progress=True, progress=41.6)  # fmt: skip
+    route = b.route(busy)
+    assert state_values(route, busy) == {
+        "firmware_installed": "2026.11.0",
+        "firmware_newest": "2026.12.0",
+        "firmware_available": True,
+        "firmware_progress": 42.0,
+    }
+    same = UpdateState(key=40, current_version="2026.12.0", latest_version="2026.12.0")
+    assert state_values(route, same)["firmware_available"] is False
+    assert state_values(route, same)["firmware_progress"] is None
+    gone = UpdateState(key=40, missing_state=True)
+    assert set(state_values(route, gone).values()) == {None}
+
+    calls = command_calls(b.board, {"action": "install_firmware_update"})
+    assert [(c.method, c.kwargs) for c in calls] == [
+        ("update_command", {"key": 40, "command": UpdateCommand.INSTALL})
+    ]
+    calls = command_calls(b.board, {"action": "check_firmware_update"})
+    assert calls[0].kwargs["command"] == UpdateCommand.CHECK
+
+
+def test_the_firmware_names_are_kept_for_the_device_builder():
+    # A text sensor called "Firmware status" doesn't take the name the
+    # plugin gives a board the Device Builder keeps.
+    from aioesphomeapi import TextSensorInfo
+
+    b = build_board(INFO, [TextSensorInfo(object_id="firmware_status", key=3, name="Firmware status")])
+    assert "firmware_status" not in b.board.attributes
+    assert "firmware_status_text_sensor" in b.board.attributes
