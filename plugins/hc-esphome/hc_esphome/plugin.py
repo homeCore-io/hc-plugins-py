@@ -26,9 +26,11 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any
 
@@ -56,7 +58,7 @@ from homecore_plugin_sdk import (
 )
 from homecore_plugin_sdk.device_id import split
 
-from . import __version__, bridge, builder, settings
+from . import __version__, bridge, builder, firmware, settings
 from .boards import (
     BoardError,
     BoardRecord,
@@ -91,6 +93,13 @@ NOTICE_GRACE_SECS = 90.0
 #: is given when it connects. It comes retained, just after the plugin's
 #: connect; a homeCore too old to say it costs this much.
 TIME_ZONE_WAIT_SECS = 2.0
+#: How often the Device Builder is asked what changed: a board whose YAML
+#: was edited, a new ESPHome. The plugin's page asks too, when it's opened.
+BUILDER_REFRESH_SECS = 600.0
+#: How fresh what the Device Builder said must be for the page.
+BUILDER_FRESH_SECS = 30.0
+#: How long a board may take to come back after its firmware is installed.
+INSTALL_BACK_SECS = 180.0
 SERVICE = "_esphomelib._tcp.local."
 DOCS = "https://homecore.io/docs/plugins/esphome"
 
@@ -226,7 +235,21 @@ def capabilities() -> Capabilities:
                 # Worst case: list 8 s + read config 30 s + try 15 s + start 10 s.
                 timeout_ms=90_000,
             ),
+            Action(
+                id="install_firmware",
+                label="Install a board's firmware",
+                description=(
+                    "Build a board's firmware from its YAML in the Device Builder and install it over the air."
+                ),
+                params={"type": "object", "properties": {"id": _BOARD_ID}, "required": ["id"]},
+                stream=True,
+                requires_role=RequiresRole.ADMIN,
+                # Build, install and the board's restart; a first build
+                # fetches the whole toolchain.
+                timeout_ms=int((builder.JOB_SECS * 2 + INSTALL_BACK_SECS + 60) * 1000),
+            ),
         ],
+        alert_kinds=firmware.ALERT_KINDS,
         config_schema=settings.CONFIG_SCHEMA,
         config_descriptor=settings.CONFIG_DESCRIPTOR,
         # Reading devices for a board's homeassistant sensors, and commanding
@@ -318,6 +341,15 @@ class BoardLink:
         self.refused = ""
         #: The time zone its connection gives the board.
         self.time_zone: str | None = None
+        #: How many times it has connected, to see it come back after an
+        #: install (the same YAML builds the same firmware, so nothing else
+        #: about it need change).
+        self.connects = 0
+
+    @property
+    def firmware(self) -> firmware.Firmware:
+        """Its firmware, kept by the plugin: an install outlives a reconnect."""
+        return self.plugin.firmware_of(self.record.id)
 
     def public(self) -> dict:
         out = self.record.public()
@@ -328,7 +360,8 @@ class BoardLink:
                    devices=len(self.device_ids),
                    skipped=self.board.skipped if self.board else [],
                    reads=sorted(f"{d} {a}" if a else d for d, a in self.wants),
-                   refused=self.refused or None)  # fmt: skip
+                   refused=self.refused or None,
+                   firmware=self.firmware.public())  # fmt: skip
         return out
 
     async def start(self) -> None:
@@ -382,6 +415,7 @@ class BoardLink:
             self.record = self.plugin.store.update(self.record.id, node=board.node)
         self.info, self.board, self.entities, self.services = info, board, entities, services
         self.status, self.error = "connected", ""
+        self.connects += 1
         self.down_since = None
         logger.info("Board %s connected at %s (ESPHome %s, %d entities)",
                     board.node, self.record.host, info.esphome_version, len(entities))  # fmt: skip
@@ -563,6 +597,16 @@ class EspHomePlugin(PluginBase):
         self._followed: dict[str, dict] = {}
         self._following: set[str] = set()
         self._follow_lock = threading.Lock()
+        #: Each board's firmware, by board id (firmware.py).
+        self._firmware: dict[str, firmware.Firmware] = {}
+        self._firmware_lock = threading.Lock()
+        #: When the Device Builder was last asked about the boards.
+        self._builder_seen = 0.0
+        self._builder_asking = threading.Lock()
+
+    def firmware_of(self, board_id: str) -> firmware.Firmware:
+        with self._firmware_lock:
+            return self._firmware.setdefault(board_id, firmware.Firmware())
 
     # ── life ──────────────────────────────────────────────────────────────
 
@@ -599,6 +643,7 @@ class EspHomePlugin(PluginBase):
             self._loop.call_soon_threadsafe(
                 lambda: self._loop.run_in_executor(None, self._check_builder_open)
             )
+        self._loop.call_soon_threadsafe(self._builder_tick)
         self.refresh_notices()
         # The first notices wait out the grace period; look again after it.
         self._loop.call_soon_threadsafe(self._loop.call_later, NOTICE_GRACE_SECS + 1, self.refresh_notices)
@@ -668,6 +713,16 @@ class EspHomePlugin(PluginBase):
         board = link.board
         if board is None:
             return
+        fw_on = link.firmware.builder is not None
+        attrs, acts = board.board.attributes, board.board.actions
+        for name, attr in firmware.attributes().items():
+            if fw_on:
+                attrs[name] = attr
+            else:
+                attrs.pop(name, None)
+        acts[:] = [a for a in acts if a.get("id") != firmware.INSTALL_ACTION["id"]]
+        if fw_on:
+            acts.append(firmware.INSTALL_ACTION)
         ids = set()
         keys: dict[str, list[str]] = {}
         with self._dev_lock:
@@ -678,9 +733,20 @@ class EspHomePlugin(PluginBase):
             gone = link.device_ids - ids
             for device_id in gone:
                 self.devices.pop(device_id, None)
+        board_id = self.device_id(board.board.local)
+        info = link.info
         for dev in board.all_devices():
             device_id = self.device_id(dev.local)
             self.register_device_full(device_id, dev.name, device_type=dev.device_type)
+            # What it is and runs, for the device's page and the System
+            # page's firmware list; what each controllable sits behind.
+            if dev is board.board:
+                self.register_device(device_id, dev.name, dev.schema(),
+                                     manufacturer=(info.manufacturer or None) if info else None,
+                                     model=(info.model or None) if info else None,
+                                     sw_version=(info.esphome_version or None) if info else None)  # fmt: skip
+            else:
+                self.register_device(device_id, dev.name, dev.schema(), parent_device_id=board_id)
             self.register_device_schema(device_id, dev.schema())
             # A device homeCore has never had gets its whole state once, so a
             # value the board hasn't reported yet (an empty text, an event not
@@ -691,6 +757,8 @@ class EspHomePlugin(PluginBase):
             # which the board never says again. Partials follow either way.
             if device_id not in link.record.devices and device_id not in link.device_ids:
                 known = dict(link.values.get(device_id, {}))
+                if dev is board.board and fw_on:
+                    known.update(link.firmware.values())
                 self.publish_state(device_id, {k: known.get(k) for k in dev.state_keys})
             else:
                 # A name it had and no longer has: homeCore would keep it,
@@ -707,11 +775,22 @@ class EspHomePlugin(PluginBase):
             logger.info("Board %s no longer has %s; removing it", board.node, device_id)
             self.unregister_device(device_id)
         link.device_ids = ids
+        self.publish_firmware(link)
         if self.store is not None and (set(link.record.devices) != ids or link.record.keys != keys):
             try:
                 link.record = self.store.update(link.record.id, devices=sorted(ids), keys=keys)
             except BoardError:
                 pass  # removed meanwhile
+
+    def publish_firmware(self, link: BoardLink) -> None:
+        """Its firmware's attributes and alerts, as they are now."""
+        if link.board is None:
+            return
+        device_id = self.device_id(link.board.board.local)
+        fw = link.firmware
+        if fw.builder is not None:
+            self.publish_state_partial(device_id, fw.values())
+        self.set_alerts(device_id, fw.alerts())
 
     def set_available(self, link: BoardLink, available: bool) -> None:
         for device_id in link.device_ids:
@@ -724,6 +803,20 @@ class EspHomePlugin(PluginBase):
             self.publish_command_result(device_id, False, "unknown", "this plugin has no such device")
             return
         link, dev = found
+        if dev.entity is None and payload.get("action") == firmware.INSTALL_ACTION["id"]:
+            if link.firmware.builder is None:
+                self.publish_command_result(device_id, False, "invalid",
+                                            "the Device Builder doesn't have this board's YAML")  # fmt: skip
+                return
+            if link.firmware.state == "installing":
+                self.publish_command_result(device_id, False, "busy", "its firmware is being installed now")
+                return
+            board_id = link.record.id
+            threading.Thread(target=self._install_quietly, args=(board_id,),
+                             name=f"esphome-install-{board_id}", daemon=True).start()  # fmt: skip
+            # Started: its firmware_status and alerts say how it goes.
+            self.publish_command_result(device_id, True)
+            return
         try:
             calls = command_calls(dev, payload)
         except CommandError as err:
@@ -917,12 +1010,20 @@ class EspHomePlugin(PluginBase):
             return {"status": "error", "error": "the plugin is still starting"}
         try:
             if action == "boards":
+                url = self.store.builder_url
+                if (
+                    url
+                    and self._loop is not None
+                    and time.monotonic() - self._builder_seen > BUILDER_FRESH_SECS
+                ):
+                    # It shows what the last look found; the page asks again.
+                    self._loop.call_soon_threadsafe(self._ask_builder_soon)
                 return {"boards": [link.public() for link in list(self.links.values())],
                         "discovery": self.store.discovery, "docs": DOCS,
-                        "builder_url": self.store.builder_url,
+                        "builder_url": url,
                         "builder_username": self.store.builder_username,
-                        "builder_open": bool(self._builder_open and self.store.builder_url),
-                        "builder_here": "" if self.store.builder_url else self._builder_here()}  # fmt: skip
+                        "builder_open": bool(self._builder_open and url),
+                        "builder_here": "" if url else self._builder_here()}  # fmt: skip
             if action == "add_board":
                 self._add_board(params, ctx)
                 return None
@@ -944,6 +1045,9 @@ class EspHomePlugin(PluginBase):
             if action == "add_from_builder":
                 self._add_from_builder(params, ctx)
                 return None
+            if action == "install_firmware":
+                say = (lambda pct, text: ctx.progress(percent=pct, message=text)) if ctx else None
+                return self._answer(ctx, self.install_firmware(str(params.get("id", "")), say))
         except BoardError as err:
             if ctx is not None:
                 ctx.error(str(err))
@@ -1023,6 +1127,7 @@ class EspHomePlugin(PluginBase):
             builder.list_boards(url, (username, password) if username else None)
         self.store.set_builder(url, username, password)
         self._check_builder_open()
+        self._refresh_builder()
         return {"builder_url": self.store.builder_url, "builder_username": self.store.builder_username,
                 "builder_open": bool(self._builder_open)}  # fmt: skip
 
@@ -1032,6 +1137,164 @@ class EspHomePlugin(PluginBase):
         url = self.store.builder_url if self.store is not None else ""
         self._builder_open = (builder.has_password(url) is False) if url else None
         self.refresh_notices()
+
+    # ── firmware, through the Device Builder ──────────────────────────────
+
+    def _builder_tick(self) -> None:
+        """Ask the Device Builder about the boards now and every
+        BUILDER_REFRESH_SECS; in the event loop."""
+        assert self._loop is not None
+        self._ask_builder_soon()
+        self._loop.call_later(BUILDER_REFRESH_SECS, self._builder_tick)
+
+    def _ask_builder_soon(self) -> None:
+        assert self._loop is not None
+        self._loop.run_in_executor(None, self._refresh_builder)
+
+    def _refresh_builder(self) -> None:
+        """What the Device Builder says of each board (its YAML changed, a
+        newer ESPHome); blocking. A Device Builder that can't be reached keeps
+        what it last said."""
+        if self.store is None or self._loop is None:
+            return
+        if not self._builder_asking.acquire(blocking=False):
+            return  # being asked already
+        try:
+            url = self.store.builder_url
+            found: dict[str, builder.BuilderBoard] = {}
+            if url:
+                try:
+                    found = {b.node: b for b in builder.list_boards(url, self.store.builder_auth)}
+                except BoardError as err:
+                    logger.warning("Asking the Device Builder about the boards: %s", err)
+                    return
+            self._builder_seen = time.monotonic()
+            self._loop.call_soon_threadsafe(self._apply_builder, found)
+        finally:
+            self._builder_asking.release()
+
+    def _apply_builder(self, found: dict[str, builder.BuilderBoard]) -> None:
+        """In the event loop: a board that comes into the Device Builder, or
+        leaves it, gains or loses its firmware attributes and action."""
+        for link in list(self.links.values()):
+            fw = link.firmware
+            new = found.get(link.record.node) if link.record.node else None
+            had, fw.builder = fw.builder, new
+            if (had is None) != (new is None):
+                self.declare(link)
+            elif new is not None and had != new:
+                self.publish_firmware(link)
+
+    def _install_quietly(self, board_id: str) -> None:
+        """An install asked for by the board's device action: its status and
+        alerts say how it goes."""
+        try:
+            self.install_firmware(board_id, None)
+        except BoardError as err:
+            logger.warning("Installing firmware on board %s: %s", board_id, err)
+
+    def install_firmware(self, board_id: str, say: Callable[[int, str], None] | None) -> dict:
+        """Build a board's firmware from its YAML in the Device Builder and
+        install it over the air, then wait for the board to come back on it.
+        Blocking, for minutes; *say* hears how it goes."""
+        assert self.store is not None and self._loop is not None
+        link = self.links.get(board_id)
+        if link is None:
+            raise BoardError("there is no such board")
+        url, auth = self.store.builder_url, self.store.builder_auth
+        if not url:
+            raise BoardError("no Device Builder is set up here")
+        fw = link.firmware
+        with self._firmware_lock:
+            if fw.state == "installing":
+                raise BoardError("its firmware is being installed now")
+            fw.state, fw.failure, fw.step = "installing", "", "Starting"
+        who = link.record.name or link.record.node or link.record.host
+        last: dict = {"lines": [], "said": 0.0, "pct": 5}
+
+        def why(what: str, code: int) -> BoardError:
+            line = builder.telling_line(last["lines"]) or f"exit code {code}"
+            return BoardError(f"{what}: {line[:300]} (the Device Builder's Firmware tasks has it all)")
+
+        def tell(pct: int, text: str) -> None:
+            fw.step, last["pct"], last["lines"] = text, pct, []
+            logger.info("Board %s firmware: %s", who, text)
+            if say is not None:
+                say(pct, text)
+
+        def heard(line: str, upload: bool) -> None:
+            last["lines"].append(line)
+            del last["lines"][:-400]  # enough to find why it failed
+            pct = last["pct"]
+            got = re.search(r"(\d{1,3})%", line) if upload else None
+            if got:
+                pct = last["pct"] = max(pct, min(90, 60 + int(got.group(1)) * 30 // 100))
+            now = time.monotonic()
+            if say is not None and now - last["said"] >= 1.0:
+                last["said"] = now
+                say(pct, line[:160])
+
+        # Said at once (publishing is thread-safe), so "installing" is heard
+        # before the install is done.
+        self.publish_firmware(link)
+        try:
+            boards = {b.node: b for b in builder.list_boards(url, auth)}
+            entry = boards.get(link.record.node)
+            if entry is None:
+                raise BoardError("the Device Builder doesn't have this board's YAML")
+            fw.builder = entry
+            tell(10, f"Building {entry.configuration} with ESPHome {entry.esphome or '?'}")
+            code = builder.run_job(url, auth, "compile", entry.configuration, lambda s: heard(s, False))
+            if code != 0:
+                raise why("the build failed", code)
+            tell(60, f"Installing it on {link.record.host}")
+            # The board restarts after the install: it must connect again.
+            before = self._link_mark(board_id)
+            code = builder.run_job(url, auth, "upload", entry.configuration, lambda s: heard(s, True),
+                                   port=link.record.host)  # fmt: skip
+            if code != 0:
+                raise why("the install failed", code)
+            tell(92, "Waiting for the board to come back")
+            back = self._came_back(board_id, before)
+            if back is None:
+                raise BoardError(f"the board didn't come back within {INSTALL_BACK_SECS / 60:g} minutes")
+        except BoardError as err:
+            fw.state, fw.failure = "failed", str(err)
+            raise
+        except Exception as err:
+            fw.state, fw.failure = "failed", str(err) or type(err).__name__
+            logger.exception("Installing firmware on board %s", who)
+            raise BoardError(fw.failure) from err
+        else:
+            fw.state, fw.failure = None, ""
+        finally:
+            fw.step = ""
+            # The board's connection now, which may be a new one.
+            self.publish_firmware(self.links.get(board_id) or link)
+            self._refresh_builder()
+        logger.info("Board %s now runs ESPHome %s", who, back)
+        return {"board": board_id, "esphome_version": back}
+
+    def _link_mark(self, board_id: str) -> tuple[object, int]:
+        """Which connection the board has, and how many times it connected."""
+        link = self.links.get(board_id)
+        return (link, link.connects if link else 0)
+
+    def _came_back(self, board_id: str, before: tuple[object, int]) -> str | None:
+        """Wait for the board to connect again after *before*: its ESPHome
+        version, or None if it didn't in time."""
+        deadline = time.monotonic() + INSTALL_BACK_SECS
+        while time.monotonic() < deadline:
+            link = self.links.get(board_id)
+            if (
+                link is not None
+                and link.status == "connected"
+                and link.info is not None
+                and (self._link_mark(board_id) != before)
+            ):
+                return link.info.esphome_version or "?"
+            time.sleep(1.0)
+        return None
 
     def _builder_here(self) -> str:
         """A Device Builder answering on this machine, to offer while none is
@@ -1141,6 +1404,8 @@ class EspHomePlugin(PluginBase):
         assert self.store is not None
         rec = self.store.remove(board_id)
         link = self.links.pop(board_id, None)
+        with self._firmware_lock:
+            self._firmware.pop(board_id, None)
         if link is not None:
             try:
                 self._submit(link.stop()).result(timeout=10)

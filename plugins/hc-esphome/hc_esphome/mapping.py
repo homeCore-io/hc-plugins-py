@@ -65,6 +65,9 @@ from aioesphomeapi import (
     TextSensorInfo,
     TextSensorState,
     TextState,
+    UpdateCommand,
+    UpdateInfo,
+    UpdateState,
     UserService,
     UserServiceArgType,
     ValveInfo,
@@ -73,6 +76,19 @@ from aioesphomeapi import (
 from homecore_plugin_sdk import local_id
 
 logger = logging.getLogger(__name__)
+
+#: An update entity's attributes on the board's device: name suffix, kind,
+#: and what it says.
+UPDATE_PARTS = (
+    ("installed", "string", "installed"),
+    ("newest", "string", "newest"),
+    ("available", "bool", "update available"),
+    ("progress", "float", "installing"),
+)
+
+#: The firmware attributes the plugin adds to a board the Device Builder
+#: keeps (firmware.py), named as other plugins name them.
+FIRMWARE_NAMES = ("firmware_latest", "firmware_update_available", "firmware_status", "firmware_changed")
 
 #: ESPHome domains that become a device of their own.
 CONTROLLABLE = ("light", "switch", "fan", "cover", "valve", "lock", "climate")
@@ -93,6 +109,7 @@ _DOMAIN_OF: dict[type, str] = {
     SelectInfo: "select",
     TextInfo: "text",
     EventInfo: "event",
+    UpdateInfo: "update",
 }
 
 #: A state's type → the domain of the entity it is a state of.
@@ -111,6 +128,7 @@ _STATE_DOMAIN: dict[type, str] = {
     SelectState: "select",
     TextState: "text",
     Event: "event",
+    UpdateState: "update",
 }
 
 #: A sensor's device_class → homeCore's shared name for it.
@@ -271,6 +289,9 @@ class Device:
     #: On the board device: action id → the action its YAML defines
     #: (``api: actions:``).
     services: dict[str, UserService] = field(default_factory=dict)
+    #: On the board device: action id → the update entity (``update:``) it
+    #: installs or checks, and which.
+    updates: dict[str, tuple[UpdateInfo, UpdateCommand]] = field(default_factory=dict)
 
     @property
     def state_keys(self) -> list[str]:
@@ -353,7 +374,9 @@ def build_board(
     devices: list[Device] = []
     routes: dict[tuple[str, int, int], tuple[Device, str, EntityInfo, str | None]] = {}
     skipped: list[str] = []
-    taken: set[str] = set()
+    # The names the plugin gives a board the Device Builder keeps (see
+    # firmware.py), kept free of the board's own entities.
+    taken: set[str] = set(FIRMWARE_NAMES)
     subs = {d.device_id: d.name for d in info.devices}
 
     def free(*names: str) -> str:
@@ -426,6 +449,25 @@ def build_board(
                 "string", label=f"{label}: when", category=EntityCategory.DIAGNOSTIC
             )
             taken.add(f"{name}_at")
+        elif domain == "update":
+            # An update entity (update: in its YAML, such as http_request,
+            # which installs firmware from a URL): what it runs and what is
+            # out, and actions to install it and to look again.
+            name = free(oid, f"{oid}_update")
+            for suffix, kind, what in UPDATE_PARTS:
+                board.attributes[f"{name}_{suffix}"] = _attr(
+                    kind, label=f"{label}: {what}", unit="%" if suffix == "progress" else None,
+                    category=EntityCategory.DIAGNOSTIC)  # fmt: skip
+                taken.add(f"{name}_{suffix}")
+            for verb, cmd, words in (("install", UpdateCommand.INSTALL, f"Install {label}"),
+                                     ("check", UpdateCommand.CHECK, f"Check {label} for an update")):  # fmt: skip
+                # Not install_firmware: that is the Device Builder's (firmware.py).
+                action_id = f"{verb}_{name}_update"
+                board.updates[action_id] = (e, cmd)
+                act: dict[str, Any] = {"id": action_id, "label": words, "category": "Maintenance"}
+                if verb == "install":
+                    act["confirm"] = f"Install {label}? The board restarts when it's done."
+                board.actions.append(act)
         elif domain == "button":
             action_id = f"press_{oid}"
             board.buttons[action_id] = e
@@ -452,10 +494,28 @@ def build_board(
     return Board(node=node, board=board, devices=devices, routes=routes, skipped=skipped)
 
 
+#: Words a name in snake case spells in small letters that are said in
+#: capitals: ``flash_led`` is "Flash LED", not "Flash led".
+ACRONYMS = {
+    w: w.upper()
+    for w in (
+        "led", "rgb", "rgbw", "rgbww", "ir", "rf", "uv", "pir", "co2", "voc", "tvoc", "pm1",
+        "pm10", "pm25", "nox", "aqi", "ip", "mac", "url", "api", "ota", "mqtt", "http", "https", "dns",
+        "ntp", "sntp", "utc", "uart", "i2c", "i2s", "spi", "gpio", "pwm", "adc", "dac", "ble", "usb",
+        "lcd", "oled", "tft", "rtttl", "hvac", "ac", "dc", "id", "rssi", "ssid", "sd", "rtc", "ups",
+        "nfc", "rfid", "tts", "esp", "esp32", "esp8266",
+    )
+} | {"leds": "LEDs", "wifi": "Wi-Fi", "esphome": "ESPHome", "homecore": "homeCore", "ok": "OK"}  # fmt: skip
+
+
 def _sentence(name: str) -> str:
-    """``play_rtttl`` → ``Play rtttl``: an action's name as a label."""
-    words = re.sub(r"[_\-]+", " ", name).strip()
-    return words[:1].upper() + words[1:] if words else name
+    """``flash_led`` → ``Flash LED``: an action's name as a label. A word
+    with capitals of its own is left as written."""
+    words = [ACRONYMS.get(w, w) if w.islower() else w for w in re.sub(r"[_\-]+", " ", name).split()]
+    if not words:
+        return name
+    words[0] = words[0][:1].upper() + words[0][1:]
+    return " ".join(words)
 
 
 _PARAM_KIND = {
@@ -682,6 +742,8 @@ def state_values(route: tuple[Device, str, EntityInfo, str | None], state: Any) 
 
 def _board_value(dev: Device, domain: str, info: EntityInfo, name: str, state: Any) -> dict:
     if getattr(state, "missing_state", False):
+        if domain == "update":
+            return {f"{name}_{suffix}": None for suffix, _, _ in UPDATE_PARTS}
         return {name: None}
     if domain == "sensor":
         places = info.accuracy_decimals if info.accuracy_decimals >= 0 else None
@@ -697,6 +759,14 @@ def _board_value(dev: Device, domain: str, info: EntityInfo, name: str, state: A
         return {name: state.event_type, f"{name}_at": datetime.now(UTC).isoformat()}
     if domain == "number":
         return {name: _num(state.state)}
+    if domain == "update":
+        newest = state.latest_version or None
+        return {
+            f"{name}_installed": state.current_version or None,
+            f"{name}_newest": newest,
+            f"{name}_available": newest is not None and newest != state.current_version,
+            f"{name}_progress": _num(state.progress, 0) if state.in_progress and state.has_progress else None,
+        }
     return {name: state.state}
 
 
@@ -906,6 +976,9 @@ def _board_calls(dev: Device, payload: dict, action: Any) -> list[Call]:
         svc = dev.services.get(str(action))
         if svc is not None:
             return [_service_call(svc, _settings({k: v for k, v in payload.items() if k != "action"}))]
+        upd = dev.updates.get(str(action))
+        if upd is not None:
+            return [Call("update_command", {**_ref(upd[0]), "command": upd[1]})]
         btn = dev.buttons.get(str(action))
         if btn is None:
             raise CommandError(f"{dev.name} has no action {action!r}")

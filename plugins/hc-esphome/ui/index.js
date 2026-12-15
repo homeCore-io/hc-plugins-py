@@ -53,6 +53,7 @@ class EspHomePage extends HTMLElement {
 	#builderSignIn = false;
 	#builderOpen = false;
 	#builderHere = '';
+	#installing = {}; // board id → what its install is doing, while this page runs one
 	#timer;
 	#unsub;
 
@@ -209,6 +210,8 @@ class EspHomePage extends HTMLElement {
 				return this.#remove(board);
 			case 'allow':
 				return this.#allow(board);
+			case 'install':
+				return this.#install(board);
 			case 'discovery':
 				return this.#setDiscovery(!this.#discovery);
 			case 'discover':
@@ -299,6 +302,48 @@ class EspHomePage extends HTMLElement {
 		await this.#load();
 	}
 
+	async #install(board) {
+		if (!board?.firmware) return;
+		const who = board.name || board.board_name || board.host;
+		const fw = board.firmware;
+		const ok = await this.#host.ui.confirm({
+			title: `Install new firmware on ${who}?`,
+			body: `The Device Builder builds it from ${fw.configuration} with ESPHome ${fw.esphome || ''} and installs it over the air. A first build can take several minutes.`,
+			lost: [`${who} restarts and is offline for a minute or so`],
+			go: 'Install'
+		});
+		if (!ok) return;
+		this.#installing[board.id] = 'Starting…';
+		this.#draw();
+		const end = await this.#stream('install_firmware', { id: board.id }, (m) => {
+			this.#installing[board.id] = m || this.#installing[board.id];
+			if (!this.#typing()) this.#draw();
+		});
+		delete this.#installing[board.id];
+		this.#bad = end.stage !== 'complete';
+		this.#said = this.#bad
+			? `${who}: ${end.message || 'the install didn\'t work.'}`
+			: `${who} now runs ESPHome ${end.data?.esphome_version ?? ''}.`;
+		await this.#load();
+	}
+
+	#firmware(b, admin) {
+		const fw = b.firmware;
+		if (!fw) return '';
+		const doing = this.#installing[b.id] ?? (fw.status === 'installing' ? fw.step || 'Installing…' : '');
+		const tag = {
+			available: ['warn', `ESPHome ${esc(fw.esphome)} is out`],
+			changed: ['warn', 'YAML changed since install'],
+			failed: ['bad', 'Last install failed'],
+			installing: ['', 'Installing firmware'],
+			up_to_date: ['good', 'Firmware up to date']
+		}[doing ? 'installing' : fw.status] ?? ['', esc(fw.status)];
+		const can = admin && !doing && b.status === 'connected';
+		return `<div class="row"><span class="hc-tag ${tag[0]}">${tag[1]}</span>${can ? `<button class="hc-pill" data-do="install" data-id="${esc(b.id)}">${fw.status === 'up_to_date' ? 'Install again' : 'Install firmware'}</button>` : ''}</div>
+				${doing ? `<span class="hc-quiet">${esc(doing)}</span>` : ''}
+				${fw.status === 'failed' && fw.failure && !doing ? `<p class="err">${esc(fw.failure)}</p>` : ''}`;
+	}
+
 	async #setDiscovery(on) {
 		const r = await this.#host.action('set_discovery', { enabled: on });
 		this.#bad = !r.ok;
@@ -375,6 +420,7 @@ class EspHomePage extends HTMLElement {
 				${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}
 				${b.skipped?.length ? `<span class="hc-quiet">Not shown in homeCore yet: ${esc(b.skipped.join(', '))}</span>` : ''}
 				${b.reads?.length ? `<span class="hc-quiet">Reads from homeCore: ${esc(b.reads.join(', '))}</span>` : ''}
+				${this.#firmware(b, admin)}
 				${b.allow_actions ? '<span class="hc-quiet">May control homeCore devices.</span>' : b.refused ? `<p class="err">It asked to run ${esc(b.refused)}, but may not control homeCore devices.</p>` : ''}
 				${admin ? `<div class="row"><button class="hc-pill" data-do="change" data-id="${esc(b.id)}">Change</button><button class="hc-pill" data-do="allow" data-id="${esc(b.id)}">${b.allow_actions ? 'Stop it controlling devices' : 'Let it control devices'}</button><button class="hc-pill danger" data-do="remove" data-id="${esc(b.id)}">Remove</button></div>` : ''}
 			</div>`;
