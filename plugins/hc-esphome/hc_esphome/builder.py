@@ -59,12 +59,23 @@ def _basic(auth: Auth) -> str:
     return "Basic " + base64.b64encode(pair).decode("ascii")
 
 
-def _refused(code: int, said: str, auth: Auth) -> BoardError:
+class SignInError(BoardError):
+    """The Device Builder wants a sign-in it didn't get. `kind` says which:
+    "needed" (none given), "refused" (wrong) or "too_many" (locked a while)."""
+
+    def __init__(self, message: str, kind: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def _refused(code: int, said: str, auth: Auth) -> SignInError:
     if "Too many" in said:
-        return BoardError("the Device Builder refused too many tries; wait a minute and try again")
+        return SignInError(
+            "the Device Builder refused too many tries; wait a minute and try again", "too_many"
+        )
     if auth:
-        return BoardError("the Device Builder refused that username or password")
-    return BoardError("the Device Builder has a password; give its username and password")
+        return SignInError("the Device Builder refused that username or password", "refused")
+    return SignInError("the Device Builder has a password; give its username and password", "needed")
 
 
 def _get(url: str, timeout: float, auth: Auth = None) -> object:

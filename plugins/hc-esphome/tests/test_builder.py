@@ -118,8 +118,9 @@ def test_a_device_builder_with_a_password_is_signed_in_to(locked):
 
 
 def test_a_missing_or_wrong_sign_in_is_said_in_words(locked):
-    with pytest.raises(BoardError, match="has a password; give its username and password"):
+    with pytest.raises(BoardError, match="has a password; give its username and password") as got:
         builder.list_boards(locked)
+    assert got.value.kind == "needed"
     with pytest.raises(BoardError, match="refused that username or password"):
         builder.list_boards(locked, ("admin", "wrong"))
     for _ in range(3):
