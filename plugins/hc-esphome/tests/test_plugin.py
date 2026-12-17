@@ -531,6 +531,13 @@ def test_the_device_builder_sign_in_is_kept_and_never_sent_back(make_plugin):
         p._set_builder({"url": url, "username": "admin", "password": ""})
         assert p.store.builder_auth == ("admin", "s3cret")
         assert [b["node"] for b in p._builder_boards()["boards"]] == ["atom-a"]
+        # Its password changed since: the page is told to ask for the sign-in.
+        p.store.set_builder(url, "admin", "old")
+        got = p._builder_boards()
+        assert (
+            got["sign_in"] == "refused" and got["boards"] == [] and "username or password" in got["message"]
+        )
+        p.store.set_builder(url, "admin", "s3cret")
         boards = p.on_action("boards", {})
         assert boards["builder_username"] == "admin" and "s3cret" not in json.dumps(boards)
         # Stopping forgets the sign-in too.

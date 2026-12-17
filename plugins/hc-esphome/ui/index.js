@@ -122,6 +122,14 @@ class EspHomePage extends HTMLElement {
 		this.#builderErr = bad ? end.message || 'The Device Builder did not answer.' : '';
 		this.#builderBoards = bad ? [] : (end.data?.boards ?? []);
 		if (!bad) this.#builderOpen = !!end.data?.builder_open;
+		// It wants a sign-in (given a password since, or the one here is
+		// wrong): say so and open the sign-in, rather than leave it behind a
+		// button.
+		const why = !bad && end.data?.sign_in ? String(end.data.message || '') : '';
+		if (why) {
+			this.#builderErr = why.charAt(0).toUpperCase() + why.slice(1) + '.';
+			this.#builderSignIn = true;
+		}
 	}
 
 	async #setBuilder(url, username = '', password = '') {

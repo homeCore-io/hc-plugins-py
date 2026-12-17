@@ -1310,8 +1310,20 @@ class EspHomePlugin(PluginBase):
         if not url:
             return {"boards": [], "builder_url": ""}
         known = {r.node for r in self.store.all() if r.node}
+        try:
+            found = builder.list_boards(url, self.store.builder_auth)
+        except builder.SignInError as err:
+            # Not a failure the page can only show: it opens the sign-in for
+            # it, as when the Device Builder is given a password later.
+            return {
+                "boards": [],
+                "builder_url": url,
+                "builder_open": False,
+                "sign_in": err.kind,
+                "message": str(err),
+            }
         out = []
-        for b in builder.list_boards(url, self.store.builder_auth):
+        for b in found:
             item = b.public()
             item["added"] = b.node in known
             out.append(item)
