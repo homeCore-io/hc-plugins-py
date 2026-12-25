@@ -7,34 +7,26 @@
 const DOCS = 'https://homecore.io/docs/plugins/esphome';
 
 const CSS = `
-:host { display: block; }
-.page { display: flex; flex-direction: column; gap: 18px; }
-.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-.top h2 { margin: 0; font-size: 20px; }
-.boards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
-.board { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
-.board .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.board b { font-size: 16px; }
-.facts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
-.err { color: var(--alert, #b42318); font-size: 14px; margin: 0; }
-form { display: grid; gap: 10px; padding: 16px; max-width: 520px; }
-form label { display: grid; gap: 4px; font-size: 14px; font-weight: 600; }
-form input { height: 38px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--line, #ccc);
-	background: var(--surface, #fff); color: var(--ink, #111); font: inherit; }
-.two { display: grid; grid-template-columns: 1fr 110px; gap: 10px; }
-.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.said { font-size: 14px; }
-.found { padding: 8px 16px; }
-.found .line { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0;
-	border-top: 1px solid var(--card-line, #e5e5e5); }
-.found .line:first-child { border-top: none; }
-a { color: var(--accent, #9a4a07); }
+:host { display: block; color: var(--ink); }
+.page { display: flex; flex-direction: column; gap: var(--space-4, 16px); }
+.hc-panel-body { display: flex; flex-direction: column; gap: var(--space-3, 12px); }
+.row { display: flex; flex-wrap: wrap; gap: var(--space-2, 8px); align-items: center; }
+.row .hc-input { flex: 1 1 180px; min-width: 0; }
+.err { color: var(--state-bad, var(--alert)); font-size: var(--text-note); margin: 0; }
+form { display: grid; gap: var(--space-3, 12px); max-width: min(100%, 520px); }
+.two { display: grid; grid-template-columns: minmax(0, 1fr) 110px; gap: var(--space-3, 12px); }
+.name { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.name b { font-weight: 600; }
+.acts { justify-content: flex-end; }
+@media (max-width: 640px) { table.hc-data.hc-table tbody tr { padding-inline: var(--space-4); } .acts { justify-content: flex-start; flex-wrap: wrap; } }
+.sw { display: flex; align-items: center; gap: var(--space-3, 12px); cursor: pointer; }
+.sw > span { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.sw b { font-size: var(--text-body); font-weight: 600; }
+a { color: var(--accent); }
 `;
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const TAG = { connected: ['good', 'Connected'], connecting: ['', 'Connecting'], offline: ['warn', 'Offline'], error: ['bad', 'Not connecting'] };
-
-const FIELD = 'height:36px;padding:0 10px;border-radius:10px;border:1px solid var(--line,#ccc);background:var(--surface,#fff);color:var(--ink,#111)';
+const TAG = { connected: ['good', 'Connected'], connecting: ['info', 'Connecting'], offline: ['off', 'Offline'], error: ['bad', 'Not connecting'] };
 
 class EspHomePage extends HTMLElement {
 	#host;
@@ -69,6 +61,9 @@ class EspHomePage extends HTMLElement {
 		own.replaceSync(CSS);
 		this.shadowRoot.adoptedStyleSheets = h?.theme?.sheet ? [h.theme.sheet, own] : [own];
 		this.shadowRoot.addEventListener('click', (e) => this.#click(e));
+		this.shadowRoot.addEventListener('change', (e) => {
+			if (e.target?.dataset?.do === 'discovery') this.#setDiscovery(e.target.checked);
+		});
 		this.shadowRoot.addEventListener('submit', (e) => {
 			e.preventDefault();
 			this.#save();
@@ -133,7 +128,7 @@ class EspHomePage extends HTMLElement {
 	}
 
 	async #setBuilder(url, username = '', password = '') {
-		this.#busy = url ? 'Checking the Device Builder…' : '';
+		this.#busy = url ? 'Checking the Device Builder' : '';
 		this.#draw();
 		const end = await this.#stream('set_builder', { url, username, password });
 		this.#busy = '';
@@ -220,8 +215,6 @@ class EspHomePage extends HTMLElement {
 				return this.#allow(board);
 			case 'install':
 				return this.#install(board);
-			case 'discovery':
-				return this.#setDiscovery(!this.#discovery);
 			case 'discover':
 				return this.#discover();
 		}
@@ -241,7 +234,7 @@ class EspHomePage extends HTMLElement {
 		this.#form = { ...this.#form, ...v };
 		if (!v.host) return this.#say('Give the board\'s address.');
 		if (!editing && !from && !v.key) return this.#say('Give the board\'s encryption key, from api: encryption: key: in its YAML.');
-		this.#busy = editing ? 'Saving…' : 'Connecting…';
+		this.#busy = editing ? 'Saving' : 'Connecting';
 		this.#said = '';
 		this.#draw();
 		let action = editing ? 'update_board' : 'add_board';
@@ -321,7 +314,7 @@ class EspHomePage extends HTMLElement {
 			go: 'Install'
 		});
 		if (!ok) return;
-		this.#installing[board.id] = 'Starting…';
+		this.#installing[board.id] = 'Starting';
 		this.#draw();
 		const end = await this.#stream('install_firmware', { id: board.id }, (m) => {
 			this.#installing[board.id] = m || this.#installing[board.id];
@@ -338,18 +331,19 @@ class EspHomePage extends HTMLElement {
 	#firmware(b, admin) {
 		const fw = b.firmware;
 		if (!fw) return '';
-		const doing = this.#installing[b.id] ?? (fw.status === 'installing' ? fw.step || 'Installing…' : '');
+		const doing = this.#installing[b.id] ?? (fw.status === 'installing' ? fw.step || 'Installing' : '');
 		const tag = {
-			available: ['warn', `ESPHome ${esc(fw.esphome)} is out`],
-			changed: ['warn', 'YAML changed since install'],
+			available: ['on', `ESPHome ${esc(fw.esphome)} is out`],
+			changed: ['on', 'YAML changed since install'],
 			failed: ['bad', 'Last install failed'],
-			installing: ['', 'Installing firmware'],
+			installing: ['info', 'Installing firmware'],
 			up_to_date: ['good', 'Firmware up to date']
-		}[doing ? 'installing' : fw.status] ?? ['', esc(fw.status)];
+		}[doing ? 'installing' : fw.status] ?? ['off', esc(fw.status)];
 		const can = admin && !doing && b.status === 'connected';
-		return `<div class="row"><span class="hc-tag ${tag[0]}">${tag[1]}</span>${can ? `<button class="hc-pill" data-do="install" data-id="${esc(b.id)}">${fw.status === 'up_to_date' ? 'Install again' : 'Install firmware'}</button>` : ''}</div>
-				${doing ? `<span class="hc-quiet">${esc(doing)}</span>` : ''}
-				${fw.status === 'failed' && fw.failure && !doing ? `<p class="err">${esc(fw.failure)}</p>` : ''}`;
+		return `<span class="hc-state ${tag[0]}">${tag[1]}</span>
+				${doing ? `<span class="hc-small">${esc(doing)}</span>` : ''}
+				${fw.status === 'failed' && fw.failure && !doing ? `<p class="err">${esc(fw.failure)}</p>` : ''}
+				${can ? `<span class="row"><button class="hc-btn small" data-do="install" data-id="${esc(b.id)}">${fw.status === 'up_to_date' ? 'Install again' : 'Install firmware'}</button></span>` : ''}`;
 	}
 
 	async #setDiscovery(on) {
@@ -361,7 +355,7 @@ class EspHomePage extends HTMLElement {
 	}
 
 	async #discover() {
-		this.#busy = 'Listening for boards…';
+		this.#busy = 'Listening for boards';
 		this.#found = null;
 		this.#draw();
 		const end = await this.#stream('discover', {});
@@ -377,84 +371,102 @@ class EspHomePage extends HTMLElement {
 		const boards = this.#boards;
 		const f = this.#form;
 		const editing = f?.id;
+		const online = boards.filter((b) => b.status === 'connected').length;
+		const stat = (label, value, note, bad = false) =>
+			`<div class="hc-stat${bad ? ' bad' : ''}"><span class="hc-eyebrow">${esc(label)}</span><span class="hc-stat-value">${esc(value)}</span><span class="hc-small">${esc(note)}</span></div>`;
+		const builderNote = !this.#builderUrl
+			? 'Add its boards without copying keys'
+			: this.#builderOpen
+				? 'It has no password'
+				: this.#builderUser
+					? `As ${this.#builderUser}`
+					: 'No sign-in needed';
+		const actions = admin
+			? `<span class="row">
+				${this.#discovery ? '<button class="hc-btn" data-do="discover">Look for boards</button>' : ''}
+				<button class="hc-btn go" data-do="add">Add a board</button>
+			</span>`
+			: '';
 		this.shadowRoot.innerHTML = `
 <div class="page">
-	<div class="top">
-		<div>
-			<h2>ESPHome boards</h2>
-			<span class="hc-quiet">${boards.length ? `${boards.length} board${boards.length === 1 ? '' : 's'} · ${boards.filter((b) => b.status === 'connected').length} connected` : 'None added yet'} · <a href="${DOCS}" target="_blank" rel="noopener">How to add one</a></span>
+	<section class="hc-stats" aria-label="ESPHome at a glance">
+		${stat('Boards', boards.length, boards.length ? `${boards.reduce((n, b) => n + (b.devices || 0), 0)} devices in homeCore` : 'None added yet')}
+		${stat('Online', boards.length ? `${online} of ${boards.length}` : '0', boards.length - online ? `${boards.length - online} not connected` : boards.length ? 'All connected' : 'Nothing to reach', boards.length - online > 0)}
+		${stat('Device Builder', this.#builderUrl ? (this.#builderUser ? 'Signed in' : 'In use') : 'Not used', builderNote, !!this.#builderUrl && this.#builderOpen)}
+		${stat('Finding boards', this.#discovery ? 'On' : 'Off', this.#discovery ? 'Listens on the network' : 'Boards are added by address')}
+	</section>
+	${this.#error ? `<div class="hc-notice bad" role="alert"><span class="hc-notice-text">${esc(this.#error)}</span></div>` : ''}
+	${this.#busy ? `<p class="hc-small" role="status">${esc(this.#busy)}</p>` : ''}
+	${this.#said ? (this.#bad ? `<div class="hc-notice bad" role="alert"><span class="hc-notice-text">${esc(this.#said)}</span></div>` : `<div class="hc-notice" role="status"><span class="hc-notice-text">${esc(this.#said)}</span></div>`) : ''}
+	${f ? `<section class="hc-panel">
+		<div class="hc-panel-head"><h2>${editing ? 'Change the board' : f.from ? `Add ${esc(f.fromName)} from the Device Builder` : 'Add a board'}</h2></div>
+		<div class="hc-panel-body"><form autocomplete="off">
+		<label class="hc-field"><span class="hc-label">Name</span><input class="hc-input" name="name" maxlength="64" value="${esc(f.name)}"><span class="hc-small">Optional. The board's own name otherwise.</span></label>
+		${f.from ? `<label class="hc-field"><span class="hc-label">Address</span><input class="hc-input" name="host" placeholder="192.168.1.40" value="${esc(f.host)}" required><span class="hc-small">Its IP address. A fixed one from your router is best. The key and port come from its YAML in the Device Builder.</span></label>` : `<div class="two">
+			<label class="hc-field"><span class="hc-label">Address</span><input class="hc-input" name="host" placeholder="192.168.1.40" value="${esc(f.host)}" required></label>
+			<label class="hc-field"><span class="hc-label">Port</span><input class="hc-input" name="port" inputmode="numeric" value="${esc(f.port)}"></label>
 		</div>
-		${admin ? `<span class="row">
-			${this.#discovery ? '<button class="hc-pill" data-do="discover">Look for boards</button>' : ''}
-			<button class="hc-pill go" data-do="add">Add a board</button>
-		</span>` : ''}
-	</div>
-	${this.#error ? `<p class="err">${esc(this.#error)}</p>` : ''}
-	${this.#busy ? `<p class="said hc-quiet">${esc(this.#busy)}</p>` : ''}
-	${this.#said ? `<p class="said${this.#bad ? ' err' : ''}">${esc(this.#said)}</p>` : ''}
-	${f ? `<form class="hc-card" autocomplete="off">
-		<b>${editing ? 'Change the board' : f.from ? `Add ${esc(f.fromName)} from the Device Builder` : 'Add a board'}</b>
-		<label>Name <span class="hc-quiet">(optional; the board's own name otherwise)</span><input name="name" maxlength="64" value="${esc(f.name)}"></label>
-		${f.from ? `<label>Address <span class="hc-quiet">(its IP address; a fixed one from your router is best)</span><input name="host" placeholder="192.168.1.40" value="${esc(f.host)}" required></label>
-		<span class="hc-quiet">The key and port come from its YAML in the Device Builder.</span>` : `<div class="two">
-			<label>Address<input name="host" placeholder="192.168.1.40" value="${esc(f.host)}" required></label>
-			<label>Port<input name="port" inputmode="numeric" value="${esc(f.port)}"></label>
-		</div>
-		<label>Encryption key <span class="hc-quiet">${editing ? '(leave empty to keep it)' : '(api: encryption: key: in its YAML)'}</span>
-			<input name="key" type="password" autocomplete="new-password" spellcheck="false" value="${esc(f.key)}"></label>`}
+		<label class="hc-field"><span class="hc-label">Encryption key</span>
+			<input class="hc-input" name="key" type="password" autocomplete="new-password" spellcheck="false" value="${esc(f.key)}"><span class="hc-small">${editing ? 'Leave empty to keep it.' : 'From api: encryption: key: in its YAML.'}</span></label>`}
 		<div class="row">
-			<button class="hc-pill go" type="submit" ${this.#busy ? 'disabled' : ''}>${editing ? 'Save' : 'Connect and add'}</button>
-			<button class="hc-pill" type="button" data-do="cancel">Cancel</button>
+			<button class="hc-btn go" type="submit" ${this.#busy ? 'disabled' : ''}>${editing ? 'Save' : 'Connect and add'}</button>
+			<button class="hc-btn quiet" type="button" data-do="cancel">Cancel</button>
 		</div>
-	</form>` : ''}
-	${this.#found ? `<div class="hc-card found">
-		${this.#found.length ? this.#found.map((x, i) => `<div class="line">
-			<span><b>${esc(x.name)}</b> <span class="hc-quiet">${esc(x.host)}:${esc(x.port)}${x.version ? ` · ESPHome ${esc(x.version)}` : ''}${x.encrypted ? '' : ' · no encryption key set'}</span></span>
-			${x.added ? '<span class="hc-tag">Added</span>' : `<button class="hc-pill" data-do="add-found" data-i="${i}">Add</button>`}
-		</div>`).join('') : '<p class="hc-quiet">No boards answered. The plugin runtime may not be on the host\'s network; add boards by address instead.</p>'}
-	</div>` : ''}
-	<div class="boards">
-		${boards.map((b) => {
-			const [tone, word] = TAG[b.status] ?? ['', b.status];
-			return `<div class="hc-card board">
-				<div class="head"><b>${esc(b.name || b.board_name || b.host)}</b><span class="hc-tag ${tone}">${word}</span></div>
-				<div class="facts hc-quiet">
-					<span>${esc(b.host)}:${esc(b.port)}</span>
-					${b.node ? `<span>${esc(b.node)}</span>` : ''}
-					${b.model ? `<span>${esc(b.model)}</span>` : ''}
-					${b.esphome_version ? `<span>ESPHome ${esc(b.esphome_version)}</span>` : ''}
-					<span>${b.devices} device${b.devices === 1 ? '' : 's'}</span>
-				</div>
-				${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}
-				${b.skipped?.length ? `<span class="hc-quiet">Not shown in homeCore yet: ${esc(b.skipped.join(', '))}</span>` : ''}
-				${b.reads?.length ? `<span class="hc-quiet">Reads from homeCore: ${esc(b.reads.join(', '))}</span>` : ''}
-				${this.#firmware(b, admin)}
-				${b.allow_actions ? '<span class="hc-quiet">May control homeCore devices.</span>' : b.refused ? `<p class="err">It asked to run ${esc(b.refused)}, but may not control homeCore devices.</p>` : ''}
-				${admin ? `<div class="row"><button class="hc-pill" data-do="change" data-id="${esc(b.id)}">Change</button><button class="hc-pill" data-do="allow" data-id="${esc(b.id)}">${b.allow_actions ? 'Stop it controlling devices' : 'Let it control devices'}</button><button class="hc-pill danger" data-do="remove" data-id="${esc(b.id)}">Remove</button></div>` : ''}
-			</div>`;
-		}).join('')}
-	</div>
-	${admin ? (this.#builderUrl ? `<div class="hc-card found">
-		<div class="line"><span><b>From the Device Builder</b> <span class="hc-quiet">${esc(this.#builderUrl)}${this.#builderUser ? ` · signed in as ${esc(this.#builderUser)}` : ''}</span>${this.#builderOpen ? ' <span class="hc-tag bad" title="Anyone on your network can open it, read every board\'s key and your Wi-Fi password, and install firmware. Give it a password: see the notice.">No password</span>' : ''}</span>
-			<span class="row"><button class="hc-pill" data-do="builder-refresh">Refresh</button><button class="hc-pill" data-do="builder-signin">${this.#builderUser ? 'Change sign-in' : 'Sign in'}</button><button class="hc-pill" data-do="builder-stop">Stop using it</button></span></div>
-		${this.#builderErr ? `<p class="err">${esc(this.#builderErr)}</p>` : ''}
-		${this.#builderSignIn ? `<div class="row hc-quiet">
-			<input name="builder-user" placeholder="Username" aria-label="Device Builder username" autocomplete="off" value="${esc(this.#builderUser)}" style="${FIELD}">
-			<input name="builder-pass" type="password" placeholder="${this.#builderUser ? 'Password (empty keeps it)' : 'Password'}" aria-label="Device Builder password" autocomplete="new-password" style="${FIELD}">
-			<button class="hc-pill" data-do="builder-save">Save</button>
-			<span>Empty username for a Device Builder without a password.</span></div>` : ''}
-		${(this.#builderBoards ?? []).map((x, i) => `<div class="line">
-			<span><b>${esc(x.name)}</b> <span class="hc-quiet">${esc(x.configuration)}${x.ip ? ` · ${esc(x.ip)}` : ''}${x.encrypted ? '' : ' · no encryption key set'}</span></span>
-			${x.added ? '<span class="hc-tag good">Added</span>' : `<button class="hc-pill" data-do="builder-add" data-i="${i}" ${x.encrypted ? '' : 'disabled'}>Add</button>`}
-		</div>`).join('')}
-		${this.#builderBoards && !this.#builderBoards.length && !this.#builderErr ? '<p class="hc-quiet">No boards in the Device Builder yet.</p>' : ''}
-	</div>` : `<div class="row hc-quiet"><input name="builder" placeholder="http://192.168.1.5:6052" aria-label="Device Builder address" value="${esc(this.#builderHere)}" style="${FIELD};min-width:240px">
-		<input name="builder-user" placeholder="Username, if it has one" aria-label="Device Builder username" autocomplete="off" style="${FIELD}">
-		<input name="builder-pass" type="password" placeholder="Password" aria-label="Device Builder password" autocomplete="new-password" style="${FIELD}">
-		<button class="hc-pill" data-do="builder-use">Use ESPHome's Device Builder</button>
-		<span>Add its boards without copying keys.</span></div>`) : ''}
-	${admin ? `<label class="row hc-quiet"><button class="hc-pill" data-do="discovery">${this.#discovery ? 'Stop finding boards on the network' : 'Find boards on the network (mDNS)'}</button>
-		<span>${this.#discovery ? 'On. Needs the plugin runtime on the host\'s network.' : 'Off. Boards are added by address.'}</span></label>` : ''}
+		</form></div>
+	</section>` : ''}
+	${this.#found ? `<section class="hc-panel">
+		<div class="hc-panel-head"><h2>Found on the network</h2><span class="hc-small">${this.#found.length} answered</span></div>
+		${this.#found.length ? `<ul class="hc-list">${this.#found.map((x, i) => `<li class="hc-item">
+			<span class="hc-item-body name"><b>${esc(x.name)}</b><span class="hc-small">${esc(x.host)}:${esc(x.port)}${x.version ? ` · ESPHome ${esc(x.version)}` : ''}${x.encrypted ? '' : ' · no encryption key set'}</span></span>
+			${x.added ? '<span class="hc-state good">Added</span>' : `<button class="hc-btn small" data-do="add-found" data-i="${i}">Add</button>`}
+		</li>`).join('')}</ul>` : '<div class="hc-empty"><strong>No boards answered</strong><span>The plugin runtime may not be on the host\'s network. Add boards by address instead.</span></div>'}
+	</section>` : ''}
+	<section class="hc-panel">
+		<div class="hc-panel-head"><h2>Boards</h2>${boards.length ? actions : `<a class="hc-small" href="${DOCS}" target="_blank" rel="noopener">How to add one</a>`}</div>
+		${boards.length ? `<table class="hc-data hc-table">
+			<thead><tr><th scope="col">Board</th><th scope="col">Now</th><th scope="col">Address</th><th scope="col">Firmware</th><th scope="col">Devices</th>${admin ? '<th scope="col" class="end">Change</th>' : ''}</tr></thead>
+			<tbody>${boards.map((b) => {
+				const [tone, word] = TAG[b.status] ?? ['off', b.status];
+				return `<tr>
+					<td data-label="Board"><span class="name"><b>${esc(b.name || b.board_name || b.host)}</b>
+						<span class="hc-small">${[b.node, b.model].filter(Boolean).map(esc).join(' · ')}</span>
+						${b.skipped?.length ? `<span class="hc-small">Not shown in homeCore yet: ${esc(b.skipped.join(', '))}</span>` : ''}
+						${b.reads?.length ? `<span class="hc-small">Reads from homeCore: ${esc(b.reads.join(', '))}</span>` : ''}
+						${b.allow_actions ? '<span class="hc-small">May control homeCore devices</span>' : b.refused ? `<p class="err">It asked to run ${esc(b.refused)}, but may not control homeCore devices.</p>` : ''}</span></td>
+					<td data-label="Now"><span class="hc-state ${tone}">${word}</span>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}</td>
+					<td data-label="Address">${esc(b.host)}:${esc(b.port)}</td>
+					<td data-label="Firmware"><span class="name">${b.esphome_version ? `<span>ESPHome ${esc(b.esphome_version)}</span>` : '<span class="hc-small">Not reported</span>'}${this.#firmware(b, admin)}</span></td>
+					<td data-label="Devices">${b.devices}</td>
+					${admin ? `<td class="end"><span class="row acts"><button class="hc-btn small" data-do="change" data-id="${esc(b.id)}">Change</button><button class="hc-btn small" data-do="allow" data-id="${esc(b.id)}">${b.allow_actions ? 'Stop it controlling devices' : 'Let it control devices'}</button><button class="hc-btn small quiet danger" data-do="remove" data-id="${esc(b.id)}">Remove</button></span></td>` : ''}
+				</tr>`;
+			}).join('')}</tbody>
+		</table>` : `<div class="hc-empty"><strong>No ESPHome boards have been added yet</strong><span>Add one with its address and API encryption key${this.#discovery ? ', or look for boards on the network' : ''}.</span>${actions}</div>`}
+	</section>
+	${admin ? `<section class="hc-panel">
+		<div class="hc-panel-head"><h2>Device Builder</h2>${this.#builderUrl ? `<span class="row"><button class="hc-btn small" data-do="builder-refresh">Refresh</button><button class="hc-btn small" data-do="builder-signin">${this.#builderUser ? 'Change sign-in' : 'Sign in'}</button><button class="hc-btn small quiet" data-do="builder-stop">Stop using it</button></span>` : '<span class="hc-small">Add its boards without copying keys</span>'}</div>
+		${this.#builderUrl ? `<div class="hc-panel-body">
+			<span class="row"><span class="hc-small">${esc(this.#builderUrl)}${this.#builderUser ? ` · signed in as ${esc(this.#builderUser)}` : ''}</span>${this.#builderOpen ? '<span class="hc-state tag bad" title="Anyone on your network can open it, read every board\'s key and your Wi-Fi password, and install firmware. Give it a password: see the notice.">No password</span>' : ''}</span>
+			${this.#builderErr ? `<p class="err">${esc(this.#builderErr)}</p>` : ''}
+			${this.#builderSignIn ? `<div class="row">
+				<input class="hc-input" name="builder-user" placeholder="Username" aria-label="Device Builder username" autocomplete="off" value="${esc(this.#builderUser)}">
+				<input class="hc-input" name="builder-pass" type="password" placeholder="${this.#builderUser ? 'Password (empty keeps it)' : 'Password'}" aria-label="Device Builder password" autocomplete="new-password">
+				<button class="hc-btn go" data-do="builder-save">Save</button></div>
+				<span class="hc-small">Empty username for a Device Builder without a password.</span>` : ''}
+		</div>
+		${(this.#builderBoards ?? []).length ? `<ul class="hc-list">${this.#builderBoards.map((x, i) => `<li class="hc-item">
+			<span class="hc-item-body name"><b>${esc(x.name)}</b><span class="hc-small">${esc(x.configuration)}${x.ip ? ` · ${esc(x.ip)}` : ''}${x.encrypted ? '' : ' · no encryption key set'}</span></span>
+			${x.added ? '<span class="hc-state good">Added</span>' : `<button class="hc-btn small" data-do="builder-add" data-i="${i}" ${x.encrypted ? '' : 'disabled'}>Add</button>`}
+		</li>`).join('')}</ul>` : ''}
+		${this.#builderBoards && !this.#builderBoards.length && !this.#builderErr ? '<div class="hc-empty"><strong>No boards in the Device Builder yet</strong></div>' : ''}` : `<div class="hc-panel-body"><div class="row">
+			<input class="hc-input" name="builder" placeholder="http://192.168.1.5:6052" aria-label="Device Builder address" value="${esc(this.#builderHere)}">
+			<input class="hc-input" name="builder-user" placeholder="Username, if it has one" aria-label="Device Builder username" autocomplete="off">
+			<input class="hc-input" name="builder-pass" type="password" placeholder="Password" aria-label="Device Builder password" autocomplete="new-password">
+			<button class="hc-btn" data-do="builder-use">Use the Device Builder</button></div></div>`}
+	</section>
+	<section class="hc-panel"><div class="hc-panel-body"><label class="sw">
+		<span><b>Find boards on the network</b><span class="hc-small">${this.#discovery ? 'On. Needs the plugin runtime on the host\'s network.' : 'Off. Boards are added by address.'}</span></span>
+		<input type="checkbox" role="switch" class="hc-switch" data-do="discovery" ${this.#discovery ? 'checked' : ''}>
+	</label></div></section>` : ''}
 </div>`;
 	}
 }
