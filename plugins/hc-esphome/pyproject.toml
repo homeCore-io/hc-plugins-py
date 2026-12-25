@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hc-esphome"
-version = "0.1.5"
+version = "0.1.6"
 description = "ESPHome boards and devices, over ESPHome's native API"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
