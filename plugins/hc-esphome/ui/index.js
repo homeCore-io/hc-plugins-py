@@ -18,6 +18,7 @@ form { display: grid; gap: var(--space-3, 12px); max-width: min(100%, 520px); }
 .name { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
 .name b { font-weight: 600; }
 .acts { justify-content: flex-end; }
+@media (max-width: 640px) { table.hc-data.hc-table tbody tr { padding-inline: var(--space-4); } .acts { justify-content: flex-start; flex-wrap: wrap; } }
 .sw { display: flex; align-items: center; gap: var(--space-3, 12px); cursor: pointer; }
 .sw > span { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .sw b { font-size: var(--text-body); font-weight: 600; }
@@ -434,7 +435,7 @@ class EspHomePage extends HTMLElement {
 						${b.allow_actions ? '<span class="hc-small">May control homeCore devices</span>' : b.refused ? `<p class="err">It asked to run ${esc(b.refused)}, but may not control homeCore devices.</p>` : ''}</span></td>
 					<td data-label="Now"><span class="hc-state ${tone}">${word}</span>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}</td>
 					<td data-label="Address">${esc(b.host)}:${esc(b.port)}</td>
-					<td data-label="Firmware"><span class="name">${b.esphome_version ? `<span>ESPHome ${esc(b.esphome_version)}</span>` : ''}${this.#firmware(b, admin)}</span></td>
+					<td data-label="Firmware"><span class="name">${b.esphome_version ? `<span>ESPHome ${esc(b.esphome_version)}</span>` : '<span class="hc-small">Not reported</span>'}${this.#firmware(b, admin)}</span></td>
 					<td data-label="Devices">${b.devices}</td>
 					${admin ? `<td class="end"><span class="row acts"><button class="hc-btn small" data-do="change" data-id="${esc(b.id)}">Change</button><button class="hc-btn small" data-do="allow" data-id="${esc(b.id)}">${b.allow_actions ? 'Stop it controlling devices' : 'Let it control devices'}</button><button class="hc-btn small quiet danger" data-do="remove" data-id="${esc(b.id)}">Remove</button></span></td>` : ''}
 				</tr>`;
