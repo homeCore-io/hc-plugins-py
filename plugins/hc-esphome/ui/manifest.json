@@ -2,6 +2,7 @@
 	"host_api": 1,
 	"entry": "index.js",
 	"slots": [
-		{ "slot": "plugin.page", "element": "hc-esphome-page" }
+		{ "slot": "plugin.page", "element": "hc-esphome-page" },
+		{ "slot": "plugin.devices", "element": "hc-esphome-devices" }
 	]
 }
