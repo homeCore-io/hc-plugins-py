@@ -1,9 +1,11 @@
 <!doctype html>
 <!--
-  The plugin's page with a fake host, for checks in a real browser. Its refresh
-  runs every 100 ms here instead of 8 s. Run it headless with
-  claude-notes/tools/cdp.mjs (go to this file's file:// URL, then eval
-  `window.check.builderAddressSurvivesRefresh()`; a step that throws fails).
+  The plugin's two screens (Overview and Devices) with a fake host, for checks
+  in a real browser. Their refresh runs every 100 ms here instead of 8 s. Run
+  it headless with claude-notes/tools/cdp.mjs (go to this file's file:// URL,
+  then eval `window.check.builderAddressSurvivesRefresh()` and the other
+  checks; a step that throws fails). There is no <hc-list-tools> here, as in
+  an app from before it: Devices shows its whole list.
 -->
 <meta charset="utf-8" />
 <title>hc-esphome page</title>
@@ -39,7 +41,96 @@
 	page.host = host;
 	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+	// Devices, with two boards and what homeCore has of them. The second
+	// board's devices were registered before they named their board.
+	const dev = (device_id, name, device_type, attributes, more = {}) => ({ device_id, name, device_type, attributes, available: true, room: null, plugin_id: 'plugin.esphome', ...more });
+	let live = [
+		dev('esphome.atom-a', 'Atom A', 'sensor', { rssi: -40, uptime: 12 }, { room: 'Office', last_seen: new Date().toISOString() }),
+		dev('esphome.atom-a_light_led', 'Atom A LED', 'light', { on: true, brightness_pct: 60 }, { parent_device_id: 'esphome.atom-a' }),
+		dev('esphome.atom-b', 'Atom B', 'sensor', { rssi: -50, uptime: 3 }),
+		dev('esphome.atom-b_cover_blind', 'Atom B Blind', 'cover', { position: 40, moving: 'opening' }),
+		dev('esphome.atom-b_lock_door', 'Atom B Door', 'lock', { locked: true }, { available: false })
+	];
+	const followers = new Set();
+	const opened = [];
+	const board = (id, node, more) => ({ id, node, host: `10.0.0.${id}`, port: 6053, name: '', board_name: node, status: 'connected', devices: 0, keys: {}, skipped: [], reads: [], firmware: null, ...more });
+	const devicesHost = {
+		...host,
+		query: async () => ({
+			ok: true,
+			data: {
+				boards: [board('40', 'atom-a', { devices: 2 }), board('9', 'atom-b', { devices: 3, status: 'offline', error: 'No answer.' })],
+				discovery: true,
+				builder_url: ''
+			}
+		}),
+		devices: {
+			list: () => live,
+			get: (id) => live.find((d) => d.device_id === id),
+			label: (d) => d.name_override || d.name,
+			subscribe(f) {
+				followers.add(f);
+				f(live);
+				return () => followers.delete(f);
+			}
+		},
+		ui: { confirm: async () => true, openDevice: (id) => opened.push(id), navigate() {} }
+	};
+	const devices = document.createElement('hc-esphome-devices');
+	document.body.append(devices);
+	devices.host = devicesHost;
+	/** What an element says, its parts with | between. */
+	const text = (el) => [...el.querySelectorAll('button, span:not(:has(*))')].map((x) => x.textContent.trim()).filter(Boolean).join('|');
+
 	window.check = {
+		/** Each board opens to the homeCore devices it provides, and each of those opens its page. */
+		async boardShowsItsDevices() {
+			await sleep(300);
+			const root = devices.shadowRoot;
+			const rows = () => [...root.querySelectorAll('tbody tr:not(.kids)')];
+			if (rows().length !== 2) throw new Error(`expected 2 boards, drew ${rows().length}`);
+			if (root.querySelector('tr.kids')) throw new Error('a board was open before anyone opened it');
+			root.querySelector('[data-do=open-board][data-id="9"]').click();
+			const kids = [...root.querySelectorAll('tr.kids li')].map(text);
+			const want = ['Atom B|The board itself|2 readings', 'Atom B Blind|Cover|Opening · 40% open', 'Atom B Door|Lock|Not answering'];
+			if (JSON.stringify(kids) !== JSON.stringify(want)) throw new Error(`atom-b's devices: ${JSON.stringify(kids)}`);
+			root.querySelector('[data-do=open-board][data-id="40"]').click();
+			const a = [...root.querySelectorAll('tr.kids')][0];
+			if (!text(a).includes('Atom A LED|Light|On · 60%')) throw new Error(`atom-a's devices: ${text(a)}`);
+			a.querySelector('[data-device="esphome.atom-a_light_led"]').click();
+			rows()[0].querySelector('button.link').click();
+			if (JSON.stringify(opened) !== '["esphome.atom-a_light_led","esphome.atom-a"]') throw new Error(`opened ${JSON.stringify(opened)}`);
+			return 'listed';
+		},
+
+		/** A device's reading changing draws the list again, and leaves the form being typed in alone. */
+		async formSurvivesADeviceChange() {
+			await sleep(300);
+			const root = devices.shadowRoot;
+			root.querySelector('[data-do=open-board][data-id="40"]')?.getAttribute('aria-expanded') === 'true' || root.querySelector('[data-do=open-board][data-id="40"]').click();
+			root.querySelector('[data-do=add]').click();
+			const input = root.querySelector('form [name=host]');
+			input.focus();
+			input.value = '10.0.0.77';
+			live = live.map((d) => (d.device_id === 'esphome.atom-a_light_led' ? { ...d, attributes: { on: false } } : d));
+			followers.forEach((f) => f(live));
+			await sleep(300);
+			if (!text(root.querySelector('tr.kids')).includes('Atom A LED|Light|Off')) throw new Error('the list did not follow the device');
+			const now = root.querySelector('form [name=host]');
+			if (now !== input || now.value !== '10.0.0.77') throw new Error('the device change wiped the form');
+			root.querySelector('[data-do=cancel]').click();
+			return 'kept';
+		},
+
+		/** Overview lists no boards; in an app without the Devices screen it keeps them below. */
+		async overviewHasNoBoardList() {
+			await sleep(300);
+			const main = page.shadowRoot.getElementById('main');
+			if (main.querySelector('table')) throw new Error('Overview drew a table of boards');
+			if (!page.shadowRoot.querySelector('#older hc-esphome-devices')) throw new Error('without the list tools, Overview should keep the boards below');
+			return 'none';
+		},
+
 		/** Typing the Device Builder's address isn't undone by the page's refresh. */
 		async builderAddressSurvivesRefresh() {
 			await sleep(300);

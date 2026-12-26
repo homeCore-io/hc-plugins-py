@@ -18,7 +18,7 @@ User docs: https://homecore.io/docs/plugins/esphome
 - `hc_esphome/firmware.py`: a board's firmware status, attributes and alerts.
 - `hc_esphome/bridge.py`: what a board's YAML asks of homeCore (actions,
   events, followed values).
-- `ui/`: the plugin's page (plain JS, no build).
+- `ui/`: the plugin's screens, Overview and Devices (plain JS, no build).
 - `examples/`: two AtomS3 Lite boards for testing (`atom-a`: real LED and
   button; `atom-b`: one of each entity type). Fill `secrets.yaml` from
   `secrets.example.yaml`.
