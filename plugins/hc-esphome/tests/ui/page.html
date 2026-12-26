@@ -83,23 +83,43 @@
 	const text = (el) => [...el.querySelectorAll('button, span:not(:has(*))')].map((x) => x.textContent.trim()).filter(Boolean).join('|');
 
 	window.check = {
-		/** Each board opens to the homeCore devices it provides, and each of those opens its page. */
+		/** Each board lists the homeCore devices it provides under it, and each of those opens its page. */
 		async boardShowsItsDevices() {
 			await sleep(300);
 			const root = devices.shadowRoot;
 			const rows = () => [...root.querySelectorAll('tbody tr:not(.kids)')];
 			if (rows().length !== 2) throw new Error(`expected 2 boards, drew ${rows().length}`);
-			if (root.querySelector('tr.kids')) throw new Error('a board was open before anyone opened it');
-			root.querySelector('[data-do=open-board][data-id="9"]').click();
-			const kids = [...root.querySelectorAll('tr.kids li')].map(text);
-			const want = ['Atom B|The board itself|2 readings', 'Atom B Blind|Cover|Opening · 40% open', 'Atom B Door|Lock|Not answering'];
+			const lists = [...root.querySelectorAll('tr.kids')];
+			if (lists.length !== 2) throw new Error(`expected each board's devices under it, drew ${lists.length} lists`);
+			// atom-a is first (trouble first puts the offline atom-b first only with the list tools).
+			const a = lists[0];
+			if (!text(a).includes('Devices it provides|Atom A LED|Light|On · 60%')) throw new Error(`atom-a's devices: ${text(a)}`);
+			const kids = [...lists[1].querySelectorAll('li')].map(text);
+			// By kind, then name; the board itself is the row above, saying what it reads.
+			const want = ['Atom B Blind|Cover|Opening · 40% open', 'Atom B Door|Lock|Not answering'];
 			if (JSON.stringify(kids) !== JSON.stringify(want)) throw new Error(`atom-b's devices: ${JSON.stringify(kids)}`);
-			root.querySelector('[data-do=open-board][data-id="40"]').click();
-			const a = [...root.querySelectorAll('tr.kids')][0];
-			if (!text(a).includes('Atom A LED|Light|On · 60%')) throw new Error(`atom-a's devices: ${text(a)}`);
+			if (!text(rows()[1]).includes('2 readings')) throw new Error(`atom-b's own reading is gone: ${text(rows()[1])}`);
 			a.querySelector('[data-device="esphome.atom-a_light_led"]').click();
 			rows()[0].querySelector('button.link').click();
 			if (JSON.stringify(opened) !== '["esphome.atom-a_light_led","esphome.atom-a"]') throw new Error(`opened ${JSON.stringify(opened)}`);
+			return 'listed';
+		},
+
+		/** A device in homeCore whose board the plugin no longer has is listed by itself, not left out. */
+		async aDeviceWithNoBoardIsListed() {
+			await sleep(300);
+			const root = devices.shadowRoot;
+			const before = live;
+			live = [...live, dev('esphome.gone_switch_relay', 'Old relay', 'switch', { on: false })];
+			followers.forEach((f) => f(live));
+			await sleep(100);
+			const alone = [...root.querySelectorAll('#boards > section')][1];
+			if (!alone || !text(alone).includes('Old relay|Switch|Off')) throw new Error(`the device with no board: ${alone ? text(alone) : 'no panel'}`);
+			if ([...root.querySelectorAll('tr.kids li')].some((li) => text(li).includes('Old relay'))) throw new Error('it was given to a board');
+			live = before;
+			followers.forEach((f) => f(live));
+			await sleep(100);
+			if ([...root.querySelectorAll('#boards > section')].length !== 1) throw new Error('its panel stayed after it went');
 			return 'listed';
 		},
 
@@ -107,7 +127,6 @@
 		async formSurvivesADeviceChange() {
 			await sleep(300);
 			const root = devices.shadowRoot;
-			root.querySelector('[data-do=open-board][data-id="40"]')?.getAttribute('aria-expanded') === 'true' || root.querySelector('[data-do=open-board][data-id="40"]').click();
 			root.querySelector('[data-do=add]').click();
 			const input = root.querySelector('form [name=host]');
 			input.focus();

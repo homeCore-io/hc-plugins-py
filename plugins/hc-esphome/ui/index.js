@@ -3,10 +3,12 @@
 //
 // - hc-esphome-page (slot plugin.page, Overview): the figures, what needs a
 //   look, the Device Builder and finding boards on the network.
-// - hc-esphome-devices (slot plugin.devices, Devices): every board with how it
-//   is doing, its firmware and the homeCore devices it provides, and adding,
-//   changing or removing one. Found, narrowed and sorted with the app's list
-//   tools (<hc-list-tools>).
+// - hc-esphome-devices (slot plugin.devices, Devices): every device the plugin
+//   has, drawn a row per board (how it is doing, its firmware, changing or
+//   removing it) with the devices it provides listed under it, and adding a
+//   board. Found, narrowed and sorted with the app's list tools
+//   (<hc-list-tools>), which count and search the devices, boards and the
+//   ones they provide alike.
 //
 // Both are one class told which to draw: they read the same answer from the
 // plugin and share the form that adds a board.
@@ -31,6 +33,7 @@ form { display: grid; gap: var(--space-3, 12px); max-width: min(100%, 520px); }
 .link:hover { text-decoration: underline; }
 .hc-notice-text .hc-small { display: block; }
 tr.kids > td { padding-block-start: 0; }
+tr.kids .kids-head { display: block; }
 .acts-top { display: contents; }
 #top:empty, #form:empty, #found:empty, #boards:empty { display: none; }
 .count { display: inline-flex; align-items: center; gap: var(--space-2, 8px); white-space: nowrap; }
@@ -48,6 +51,8 @@ const TAG = { connected: ['good', 'Connected'], connecting: ['info', 'Connecting
 // ── The Devices tab's list: what its search, chips and sorts look at ─────
 
 const CHIPS = [
+	{ id: 'boards', label: 'Boards' },
+	// A chip per kind of device the boards provide goes here (kindChips).
 	{ id: 'update', label: 'Firmware to install' },
 	{ id: 'offline', label: 'Not connected', bad: true },
 	{ id: 'failed', label: 'Install failed', bad: true }
@@ -70,6 +75,8 @@ function boardRank(b) {
 	if (b.firmware?.status === 'failed' || b.refused) return 3;
 	return fwWaiting(b) ? 4 : 5;
 }
+/** A board not connected, or a device not answering. */
+const rowOffline = (r) => (r.b && !r.kid ? r.b.status !== 'connected' : r.d?.available === false || (!!r.b && r.b.status !== 'connected'));
 /** An address as something to sort by: 10.0.0.9 before 10.0.0.40. */
 const addressKey = (b) => String(b.host ?? '').replace(/\d+/g, (n) => n.padStart(3, '0'));
 
@@ -80,6 +87,15 @@ function kindWords(d) {
 	if (KINDS[t]) return KINDS[t];
 	const w = t.replace(/_/g, ' ').trim();
 	return w ? w.charAt(0).toUpperCase() + w.slice(1) : 'Device';
+}
+const KINDS_MANY = { light: 'Lights', switch: 'Switches', sensor: 'Sensors', binary_sensor: 'Sensors', contact_sensor: 'Contact sensors', thermostat: 'Thermostats', cover: 'Covers', fan: 'Fans', lock: 'Locks', valve: 'Valves', button: 'Buttons', media_player: 'Media players', siren: 'Sirens' };
+/** The chip a kind of device has: `binary_sensor` shares the sensors'. */
+const kindChip = (d) => `kind-${String(d.device_type || 'device') === 'binary_sensor' ? 'sensor' : String(d.device_type || 'device')}`;
+/** The chips for the kinds of device the boards provide, by name. */
+function kindChips(devices) {
+	const seen = new Map();
+	for (const d of devices) if (!seen.has(kindChip(d))) seen.set(kindChip(d), KINDS_MANY[d.device_type] ?? (d.device_type ? `${kindWords(d)}s` : 'Other devices'));
+	return [...seen].map(([id, label]) => ({ id, label })).sort((a, b) => a.label.localeCompare(b.label));
 }
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 /** What a device says now: a tone for the dot ('' = plain words) and the words. */
@@ -133,7 +149,7 @@ class EspHomeScreen extends HTMLElement {
 	#loaded = false;
 	#devices = []; // homeCore's devices of this plugin, live
 	#devicesKey = '';
-	#open = new Set(); // the boards whose devices are shown
+	#chipsKey = ''; // the kinds of device the chips were last made for
 	#tools;
 	#older = false; // an app without the Devices tab's own screen: the boards are drawn under Overview
 	#boards = [];
@@ -210,6 +226,7 @@ class EspHomeScreen extends HTMLElement {
 			this.shadowRoot.innerHTML = '<div class="page"><div id="main" class="page"></div><div id="older"></div></div>';
 			// An app from before the Devices tab took a plugin's own screen: the
 			// boards, and adding one, would be nowhere, so they stay here.
+			// TRANSITION(plugin-devices-tab): remove with the app-before-0.1.125 fallback.
 			this.#older = !customElements.get('hc-list-tools');
 			if (this.#older) {
 				const devices = document.createElement('hc-esphome-devices');
@@ -229,9 +246,10 @@ class EspHomeScreen extends HTMLElement {
 		this.#unsub = undefined;
 		if (this.#kind !== 'devices') return;
 		this.#unsub = this.#host.devices?.subscribe?.((list) => {
-			this.#devices = list ?? [];
+			// This plugin's own (a host that does not say whose a device is gives only these).
+			this.#devices = (list ?? []).filter((d) => !d.plugin_id || d.plugin_id === this.#host.pluginId);
 			const key = JSON.stringify(
-				this.#devices.map((d) => [d.device_id, this.#host.devices.label(d), d.room ?? null, d.last_seen ? ago(d.last_seen) : null, this.#showsDevices() ? nowWords(this.#host, d) : d.available !== false])
+				this.#devices.map((d) => [d.device_id, this.#host.devices.label(d), d.room ?? null, d.device_type ?? null, d.last_seen ? ago(d.last_seen) : null, nowWords(this.#host, d)])
 			);
 			if (key === this.#devicesKey) return;
 			this.#devicesKey = key;
@@ -332,10 +350,6 @@ class EspHomeScreen extends HTMLElement {
 		switch (b.dataset.do) {
 			case 'open-device':
 				return this.#host.ui.openDevice(b.dataset.device);
-			case 'open-board':
-				if (this.#open.has(id)) this.#open.delete(id);
-				else this.#open.add(id);
-				return this.#drawBoards();
 			case 'go-devices':
 				return this.#host.ui.navigate(devicesHref(this.#host, b.dataset.chip));
 			case 'add':
@@ -538,11 +552,6 @@ class EspHomeScreen extends HTMLElement {
 
 	// ── What a board provides ────────────────────────────────────────────
 
-	/** Whether any board's devices are in view, so what they say now matters to the drawing. */
-	#showsDevices() {
-		return this.#open.size > 0 || !!this.#tools?.value?.q;
-	}
-
 	/**
 	 * The homeCore devices a board provides, its own first. Its own is the one
 	 * named for its node; the rest say so (`parent_device_id`), or, registered
@@ -564,53 +573,106 @@ class EspHomeScreen extends HTMLElement {
 		};
 		const kids = all.filter((d) => d !== own && (d.parent_device_id ? d.parent_device_id === ownId : kept.has(d.device_id) || starts(d)));
 		const label = (d) => this.#host.devices.label(d);
-		kids.sort((x, y) => label(x).localeCompare(label(y)));
+		// An order that stays whatever the list is sorted by: by kind, then name.
+		kids.sort((x, y) => kindWords(x).localeCompare(kindWords(y)) || label(x).localeCompare(label(y)) || x.device_id.localeCompare(y.device_id));
 		return { own, kids };
 	}
 
-	/** The boards to draw: what the list tools leave, in their order. */
-	#rows() {
+	/**
+	 * What to draw: a group per board, in the list tools' order, each with the
+	 * devices it provides that are to be shown, then the devices with no board
+	 * here. The tools are given every device as a row of its own (a board, a
+	 * device a board provides, or one with no board), so they count and find
+	 * devices; a board added but not in homeCore's list yet is a row too. A
+	 * board shows when it or a device of its matches: all its devices when the
+	 * board itself matches, else only the ones that do. A sort orders the
+	 * boards, and a device goes where its board goes.
+	 */
+	#groups() {
 		const tools = this.#tools;
-		const all = this.#boards;
-		// An app from before the list tools: the whole list, as the plugin gives it.
-		if (typeof tools?.view !== 'function') return all;
 		const label = (d) => this.#host.devices.label(d);
-		const of = new Map(all.map((b) => [b, this.#devicesOf(b)]));
-		return tools.view(all, {
-			text: (b) => {
-				const { own, kids } = of.get(b);
-				return [
-					boardName(b),
-					b.board_name,
-					b.node,
-					b.model,
-					own?.manufacturer,
-					own?.room,
-					b.host,
-					b.esphome_version ? `ESPHome ${b.esphome_version}` : '',
-					(TAG[b.status] ?? [])[1],
-					...(own ? [label(own)] : []),
-					...kids.flatMap((d) => [label(d), d.name, kindWords(d), d.room])
-				];
-			},
+		const of = new Map(this.#boards.map((b) => [b, this.#devicesOf(b)]));
+		const rows = [];
+		const taken = new Set();
+		for (const b of this.#boards) {
+			const { own, kids } = of.get(b);
+			rows.push({ b, d: own });
+			if (own) taken.add(own.device_id);
+			for (const d of kids) {
+				rows.push({ b, d, kid: true });
+				taken.add(d.device_id);
+			}
+		}
+		// A device whose board is not among the plugin's: by itself, so none is left out.
+		// Not before the plugin has answered: every device would look like one.
+		if (this.#loaded && !this.#error) for (const d of this.#devices) if (!taken.has(d.device_id)) rows.push({ d });
+		const group = (found) => {
+			const out = [];
+			const at = new Map();
+			const hit = new Set(found.filter((x) => x.kid).map((x) => x.d));
+			for (const r of found) {
+				if (!r.b) {
+					out.push({ d: r.d });
+					continue;
+				}
+				if (at.has(r.b)) continue;
+				const { own, kids } = of.get(r.b);
+				const whole = found.some((x) => x.b === r.b && !x.kid);
+				const g = { b: r.b, own, of: kids.length, kids: whole ? kids : kids.filter((d) => hit.has(d)) };
+				at.set(r.b, g);
+				out.push(g);
+			}
+			return out;
+		};
+		// An app from before the list tools: the whole list, as the plugin gives it.
+		if (typeof tools?.view !== 'function') return { groups: group(rows), total: rows.length };
+		const chips = kindChips(rows.filter((r) => r.kid || !r.b).map((r) => r.d));
+		const chipsKey = chips.map((c) => c.id).join(' ');
+		if (chipsKey !== this.#chipsKey) {
+			this.#chipsKey = chipsKey;
+			tools.chips = [CHIPS[0], ...chips, ...CHIPS.slice(1)];
+		}
+		const isBoard = (r) => !!r.b && !r.kid;
+		const own = (r) => (r.b ? of.get(r.b).own : r.d);
+		const heard = (r) => {
+			const at = Date.parse(own(r)?.last_seen ?? '');
+			return Number.isFinite(at) ? -at : undefined;
+		};
+		const found = tools.view(rows, {
+			text: (r) =>
+				isBoard(r)
+					? [
+							boardName(r.b),
+							'Board',
+							r.b.board_name,
+							r.b.node,
+							r.b.model,
+							r.d?.manufacturer,
+							r.d?.room,
+							r.b.host,
+							r.b.esphome_version ? `ESPHome ${r.b.esphome_version}` : '',
+							(TAG[r.b.status] ?? [])[1],
+							...(r.d ? [label(r.d)] : [])
+						]
+					: [label(r.d), r.d.name, kindWords(r.d), r.d.room, r.d.model, r.d.manufacturer, nowWords(this.#host, r.d)[1]],
 			chips: {
-				update: fwWaiting,
-				offline: (b) => b.status !== 'connected',
-				failed: (b) => b.firmware?.status === 'failed'
+				boards: isBoard,
+				...Object.fromEntries(chips.map((c) => [c.id, (r) => !isBoard(r) && kindChip(r.d) === c.id])),
+				update: (r) => isBoard(r) && fwWaiting(r.b),
+				offline: rowOffline,
+				failed: (r) => isBoard(r) && r.b.firmware?.status === 'failed'
 			},
 			sorts: {
-				trouble: boardRank,
-				name: boardName,
-				room: (b) => of.get(b).own?.room,
-				heard: (b) => {
-					const at = Date.parse(of.get(b).own?.last_seen ?? '');
-					return Number.isFinite(at) ? -at : undefined;
-				},
-				address: addressKey,
-				count: (b) => -(b.devices || 0)
+				trouble: (r) => (r.b ? boardRank(r.b) : r.d.available === false ? 1 : 5),
+				name: (r) => (r.b ? boardName(r.b) : label(r.d)),
+				room: (r) => own(r)?.room,
+				heard,
+				address: (r) => (r.b ? addressKey(r.b) : undefined),
+				count: (r) => (r.b ? -(r.b.devices || 0) : undefined)
 			},
-			name: boardName
+			name: (r) => (r.b ? boardName(r.b) : label(r.d))
 		}).rows;
+		return { groups: group(found), total: rows.length };
 	}
 
 	// ── Drawing ──────────────────────────────────────────────────────────
@@ -680,18 +742,20 @@ class EspHomeScreen extends HTMLElement {
 		const admin = this.#admin;
 		const boards = this.#boards;
 		const cols = admin ? 6 : 5;
-		const rows = this.#rows();
-		// A search opens the boards it found, so a device it matched is in view.
-		const searching = !!this.#tools?.value?.q?.trim();
-		const body = rows.map((b) => {
+		const { groups, total } = this.#groups();
+		const line = (d, what) => {
+			const [t, w] = nowWords(this.#host, d);
+			return `<li class="hc-item"><span class="hc-item-body name"><button class="link" data-do="open-device" data-device="${esc(d.device_id)}">${esc(this.#host.devices.label(d))}</button><span class="hc-small">${esc([what ?? kindWords(d), d.room].filter(Boolean).join(' · '))}</span></span>${t ? `<span class="hc-state ${t}">${esc(w)}</span>` : `<span>${esc(w)}</span>`}</li>`;
+		};
+		const body = groups.filter((g) => g.b).map(({ b, own, kids, of }) => {
 			const [tone, word] = TAG[b.status] ?? ['off', b.status];
-			const { own, kids } = this.#devicesOf(b);
-			const open = this.#open.has(b.id) || searching;
 			const heard = own?.last_seen ? ago(own.last_seen) : '';
-			const sub = [b.node, b.model, own?.room, heard ? `heard ${heard}` : ''].filter(Boolean).map(esc).join(' · ');
+			// What the board's own device says, where it is answering: the Now column says when it is not.
+			const says = own && own.available !== false ? nowWords(this.#host, own)[1] : '';
+			const sub = [b.node, b.model, own?.room, heard ? `heard ${heard}` : '', says].filter(Boolean).map(esc).join(' · ');
 			const name = esc(boardName(b));
-			const list = [...(own ? [own] : []), ...kids];
-			const missing = (b.devices || 0) - list.length;
+			const missing = (b.devices || 0) - (own ? 1 : 0) - of;
+			const head = kids.length < of ? `${kids.length} of ${of} devices it provides` : 'Devices it provides';
 			return `<tr>
 					<td data-label="Board"><span class="name">${own ? `<button class="link" data-do="open-device" data-device="${esc(own.device_id)}">${name}</button>` : `<b>${name}</b>`}
 						<span class="hc-small">${sub}</span>
@@ -701,30 +765,37 @@ class EspHomeScreen extends HTMLElement {
 					<td data-label="Now"><span class="hc-state ${tone}">${esc(word)}</span>${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}</td>
 					<td data-label="Address">${esc(b.host)}:${esc(b.port)}</td>
 					<td data-label="Firmware"><span class="name">${b.esphome_version ? `<span>ESPHome ${esc(b.esphome_version)}</span>` : '<span class="hc-small">Not reported</span>'}${this.#firmware(b, admin)}</span></td>
-					<td data-label="Devices">${b.devices ? `<span class="count">${b.devices}<button class="hc-btn small quiet" data-do="open-board" data-id="${esc(b.id)}" aria-expanded="${open}" aria-label="${open ? 'Hide' : 'Show'} the devices ${name} provides">${open ? 'Hide' : 'Show'}</button></span>` : '0'}</td>
+					<td data-label="Devices">${b.devices || 0}</td>
 					${admin ? `<td class="end"><span class="row acts"><button class="hc-btn small" data-do="change" data-id="${esc(b.id)}">Change</button><button class="hc-btn small" data-do="allow" data-id="${esc(b.id)}">${b.allow_actions ? 'Stop it controlling devices' : 'Let it control devices'}</button><button class="hc-btn small quiet danger" data-do="remove" data-id="${esc(b.id)}">Remove</button></span></td>` : ''}
-				</tr>${open && b.devices ? `<tr class="kids"><td colspan="${cols}" data-label="">
-					${list.length ? `<ul class="hc-list" aria-label="Devices ${name} provides">${list.map((d) => {
-						const [t, w] = nowWords(this.#host, d);
-						return `<li class="hc-item"><span class="hc-item-body name"><button class="link" data-do="open-device" data-device="${esc(d.device_id)}">${esc(this.#host.devices.label(d))}</button><span class="hc-small">${esc([d === own ? 'The board itself' : kindWords(d), d.room].filter(Boolean).join(' · '))}</span></span>${t ? `<span class="hc-state ${t}">${esc(w)}</span>` : `<span>${esc(w)}</span>`}</li>`;
-					}).join('')}</ul>` : ''}
-					${missing > 0 ? `<span class="hc-small">${list.length ? `${missing} more not in homeCore's list yet.` : 'Its devices are not in homeCore\'s list yet. They appear as the board reports.'}</span>` : ''}
+				</tr>${of || missing > 0 ? `<tr class="kids"><td colspan="${cols}" data-label="">
+					${of ? `<span class="hc-small kids-head">${head}</span>` : ''}
+					${kids.length ? `<ul class="hc-list" aria-label="Devices ${name} provides">${kids.map((d) => line(d)).join('')}</ul>` : ''}
+					${missing > 0 ? `<span class="hc-small">${of || own ? `${missing} more not in homeCore's list yet.` : 'Its devices are not in homeCore\'s list yet. They appear as the board reports.'}</span>` : ''}
 				</td></tr>` : ''}`;
 		}).join('');
+		// Devices whose board is not among the plugin's: by themselves, under the boards.
+		const alone = groups.filter((g) => !g.b);
+		const aloneHtml = alone.length ? `<section class="hc-panel">
+		<div class="hc-panel-head"><h2>Without a board</h2><span class="hc-small">Devices in homeCore whose board is not in the list</span></div>
+		<ul class="hc-list">${alone.map((g) => line(g.d)).join('')}</ul>
+	</section>` : '';
 		const empty = !this.#loaded
 			? '<div class="hc-empty"><span>Asking the plugin</span></div>'
 			: this.#error
 				? ''
 				: `<div class="hc-empty"><strong>No ESPHome boards have been added yet</strong><span>${admin ? `Add one with its address and API encryption key${this.#discovery ? ', or look for boards on the network' : ''}. With a Device Builder set on Overview, its boards are added there without copying keys.` : 'An admin adds one with its address and API encryption key.'}</span></div>`;
 		// Nothing drawn for an empty result: the tools say "Nothing matches".
-		if (boards.length && !rows.length) return void (box.innerHTML = '');
+		if (total && !groups.length) return void (box.innerHTML = '');
+		const shown = groups.some((g) => g.b);
+		// Only devices with no board match: the boards' panel would say there are none.
+		if (!shown && boards.length) return void (box.innerHTML = aloneHtml);
 		box.innerHTML = `<section class="hc-panel">
-		<div class="hc-panel-head"><h2>Boards</h2>${boards.length ? `<span class="hc-small">Open a board for its own page, or show the devices it provides</span>` : `<a class="hc-small" href="${DOCS}" target="_blank" rel="noopener">How to add one</a>`}</div>
-		${boards.length ? `<table class="hc-data hc-table">
+		<div class="hc-panel-head"><h2>Boards</h2>${boards.length ? `<span class="hc-small">Open a board, or a device it provides, for its own page</span>` : `<a class="hc-small" href="${DOCS}" target="_blank" rel="noopener">How to add one</a>`}</div>
+		${shown ? `<table class="hc-data hc-table">
 			<thead><tr><th scope="col" data-sort="name">Board</th><th scope="col" data-sort="trouble">Now</th><th scope="col" data-sort="address">Address</th><th scope="col">Firmware</th><th scope="col" data-sort="count">Devices</th>${admin ? '<th scope="col" class="end">Change</th>' : ''}</tr></thead>
 			<tbody>${body}</tbody>
 		</table>` : empty}
-	</section>`;
+	</section>${aloneHtml}`;
 	}
 
 	// ── Overview ─────────────────────────────────────────────────────────
