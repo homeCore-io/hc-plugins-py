@@ -43,7 +43,50 @@ tr.kids .kids-head { display: block; }
 .sw > span { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .sw b { font-size: var(--text-body); font-weight: 600; }
 a { color: var(--accent); }
+#wall:empty { display: none; }
+.wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: var(--space-3, 12px); }
+.bd { display: flex; flex-direction: column; gap: var(--space-2, 8px); min-width: 0; padding: var(--space-3, 12px); border: 1px solid var(--line); border-radius: var(--r-l); background: var(--surface-2); }
+.bd.bad { border-color: var(--state-bad); }
+.bd-top { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: var(--space-3, 12px); min-width: 0; cursor: pointer; border-radius: var(--r-m); }
+.bd-top:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bd-top:hover b { text-decoration: underline; }
+.bd-words { display: flex; flex-direction: column; gap: 2px; min-width: 0; align-items: flex-start; }
+.bd-words b { font-weight: 600; overflow-wrap: anywhere; }
+.pcb { flex: none; fill: none; stroke: var(--line-strong); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.pcb .card { fill: var(--surface); }
+.pcb .can { fill: var(--track-off); stroke: var(--ink-muted); }
+.pcb .trace { stroke: var(--ink-muted); }
+.pcb .pin { fill: var(--ink-muted); stroke: none; opacity: 0.6; }
+.pcb .led { stroke: none; fill: var(--ink-muted); }
+.bd.good .pcb .led { fill: var(--state-good); }
+.bd.info .pcb .led { fill: var(--accent); }
+.bd.bad .pcb .led { fill: var(--state-bad); }
+.bd.good .pcb .wave { stroke: var(--state-good); }
+.pcb .wave { stroke: none; }
+.bd.off .pcb, .bd.bad .pcb { opacity: 0.6; }
+.kids { display: flex; flex-wrap: wrap; gap: var(--space-2, 8px); }
+.kid { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: baseline; gap: var(--space-2, 8px); max-width: 100%; padding: 3px var(--space-2, 8px); border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--surface); font-size: var(--text-small); }
+.kid:hover { border-color: var(--line-strong); }
+.kid:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kid span { color: var(--ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kid b { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.kid.on { border-color: var(--state-on); }
+.kid.on b { color: var(--state-on); }
+.kid.bad b { color: var(--state-bad); }
 `;
+
+/** A board, drawn: its radio's can and antenna, its pins, its USB port, and a light that says how the link is. */
+const PCB = `<svg class="pcb" viewBox="0 0 96 60" width="96" height="60" aria-hidden="true">
+	<rect class="card" x="6" y="8" width="84" height="44" rx="5"/>
+	<rect class="can" x="14" y="17" width="30" height="26" rx="2"/>
+	<path class="trace" d="M48 20h6v6h6v-6h6v6h6v-6h6"/>
+	<rect x="78" y="33" width="12" height="12" rx="1.5"/>
+	<circle class="led" cx="56" cy="38" r="3.2"/>
+	<path class="wave" d="M62 33a7 7 0 0 1 0 10M66 30a12 12 0 0 1 0 16"/>
+	${[14, 22, 30, 38, 46, 54, 62, 70].map((x) => `<circle class="pin" cx="${x}" cy="12" r="1.3"/><circle class="pin" cx="${x}" cy="48" r="1.3"/>`).join('')}
+</svg>`;
+/** The most of a board's devices Overview shows as chips; the rest are counted. */
+const KIDS_SHOWN = 8;
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const TAG = { connected: ['good', 'Connected'], connecting: ['info', 'Connecting'], offline: ['off', 'Offline'], error: ['bad', 'Not connecting'] };
@@ -149,6 +192,7 @@ class EspHomeScreen extends HTMLElement {
 	#loaded = false;
 	#devices = []; // homeCore's devices of this plugin, live
 	#devicesKey = '';
+	#wallHtml = '';
 	#chipsKey = ''; // the kinds of device the chips were last made for
 	#tools;
 	#older = false; // an app without the Devices tab's own screen: the boards are drawn under Overview
@@ -223,7 +267,7 @@ class EspHomeScreen extends HTMLElement {
 			this.#tools.chips = CHIPS;
 			this.#tools.sorts = SORTS;
 		} else {
-			this.shadowRoot.innerHTML = '<div class="page"><div id="main" class="page"></div><div id="older"></div></div>';
+			this.shadowRoot.innerHTML = '<div class="page"><div id="wall"></div><div id="main" class="page"></div><div id="older"></div></div>';
 			// An app from before the Devices tab took a plugin's own screen: the
 			// boards, and adding one, would be nowhere, so they stay here.
 			// TRANSITION(plugin-devices-tab): remove with the app-before-0.1.125 fallback.
@@ -244,7 +288,6 @@ class EspHomeScreen extends HTMLElement {
 	#follow() {
 		this.#unsub?.();
 		this.#unsub = undefined;
-		if (this.#kind !== 'devices') return;
 		this.#unsub = this.#host.devices?.subscribe?.((list) => {
 			// This plugin's own (a host that does not say whose a device is gives only these).
 			this.#devices = (list ?? []).filter((d) => !d.plugin_id || d.plugin_id === this.#host.pluginId);
@@ -253,7 +296,8 @@ class EspHomeScreen extends HTMLElement {
 			);
 			if (key === this.#devicesKey) return;
 			this.#devicesKey = key;
-			this.#drawBoards();
+			if (this.#kind === 'devices') this.#drawBoards();
+			else this.#drawWall();
 		});
 	}
 
@@ -680,7 +724,44 @@ class EspHomeScreen extends HTMLElement {
 	#draw() {
 		if (!this.shadowRoot.firstChild) return;
 		if (this.#kind === 'devices') this.#drawDevices();
-		else this.#drawOverview();
+		else {
+			this.#drawWall();
+			this.#drawOverview();
+		}
+	}
+
+	/**
+	 * Overview's boards, drawn: each with its light, its firmware and what its
+	 * devices say now. Its own part of the page, written only when what it says
+	 * changed, so a reading that moves never touches the forms under it.
+	 */
+	#drawWall() {
+		const box = this.shadowRoot.getElementById('wall');
+		if (!box) return;
+		const boards = [...this.#boards].sort((x, y) => boardRank(x) - boardRank(y) || boardName(x).localeCompare(boardName(y)));
+		const html = boards.length
+			? `<section class="hc-panel">
+		<div class="hc-panel-head"><h2>Boards</h2><span class="hc-small">Each board and what its devices say now. Open one for its own page.</span></div>
+		<div class="hc-panel-body"><div class="wall">${boards.map((b) => {
+			const [tone, word] = TAG[b.status] ?? ['off', b.status];
+			const { own, kids } = this.#devicesOf(b);
+			const sub = [b.model, b.esphome_version ? `ESPHome ${b.esphome_version}` : '', own?.room].filter(Boolean).map(esc).join(' · ');
+			const top = `${PCB}<span class="bd-words"><b>${esc(boardName(b))}</b>${sub ? `<span class="hc-small">${sub}</span>` : ''}<span class="hc-state ${tone}">${esc(word)}</span></span>`;
+			const more = kids.length - KIDS_SHOWN;
+			return `<div class="bd ${tone}">
+				${own ? `<button class="bd-top" data-do="open-device" data-device="${esc(own.device_id)}">${top}</button>` : `<button class="bd-top" data-do="go-devices" data-chip="">${top}</button>`}
+				${b.error ? `<p class="err">${esc(b.error)}</p>` : ''}
+				${kids.length ? `<div class="kids">${kids.slice(0, KIDS_SHOWN).map((d) => {
+					const [t, w] = nowWords(this.#host, d);
+					return `<button class="kid ${t}" data-do="open-device" data-device="${esc(d.device_id)}"><span>${esc(this.#host.devices.label(d))}</span><b>${esc(w.replace(/^[a-z0-9 ]+: /, ''))}</b></button>`;
+				}).join('')}${more > 0 ? `<button class="kid" data-do="go-devices" data-chip=""><span>and ${more} more</span></button>` : ''}</div>` : `<span class="hc-small">${b.status === 'connected' ? 'It provides no devices yet.' : 'Its devices show once it connects.'}</span>`}
+			</div>`;
+		}).join('')}</div></div>
+	</section>`
+			: '';
+		if (html === this.#wallHtml) return;
+		this.#wallHtml = html;
+		box.innerHTML = html;
 	}
 
 	/** What the plugin said, what is going on, and what just happened. */
