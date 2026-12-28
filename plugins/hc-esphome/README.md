@@ -1,9 +1,21 @@
 # hc-esphome
 
-ESPHome boards in homeCore, over ESPHome's native API (`aioesphomeapi`, the
-client Home Assistant uses). A Python plugin; it runs in a plugin runtime.
+[ESPHome](https://esphome.io) boards in homeCore: the lights, switches, covers,
+fans, locks and thermostats on them, and their sensors and buttons.
 
-User docs: https://homecore.io/docs/plugins/esphome
+![Each board drawn with its link and what its devices say now](docs/boards.png)
+
+*The Overview, drawn by the plugin's own code with made-up boards.*
+
+The plugin connects to each board over ESPHome's native API, the one Home
+Assistant uses (`aioesphomeapi`). A board pushes every change as it happens,
+and nothing goes through the cloud. It can also read your boards and keys from
+ESPHome's Device Builder, and build and install firmware through it.
+
+It is a Python plugin and runs in a homeCore plugin runtime. Setting it up is
+in the docs: https://homecore.io/docs/plugins/esphome
+
+## What is where
 
 - `hc_esphome/mapping.py`: entities → homeCore devices, states → attributes,
   commands → API calls. Pure; most tests are here.
@@ -23,8 +35,10 @@ User docs: https://homecore.io/docs/plugins/esphome
   button; `atom-b`: one of each entity type). Fill `secrets.yaml` from
   `secrets.example.yaml`.
 
-Test: `pytest` with the SDK and this package installed. Run by hand against a
-broker: `python -m hc_esphome.plugin config.toml` with a `[homecore]` table
+## Working on it
+
+Test: `pytest` with the SDK and this package installed. Never test against a
+real house; use a sandbox homeCore. Run by hand against a broker: `python -m hc_esphome.plugin config.toml` with a `[homecore]` table
 (`broker_host`, `broker_port`, `plugin_id`); `HC_ESPHOME_DATA_DIR` sets where
 the board list is kept.
 

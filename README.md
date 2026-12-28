@@ -1,18 +1,26 @@
 # hc-plugins-py
 
-homeCore plugins written in Python. One directory per plugin, one CI, one
-release workflow — mirroring what `core/plugins/` does for the Rust ones.
+homeCore plugins written in Python. One directory per plugin, one CI and one
+release workflow, the way `core/plugins/` holds the Rust ones.
 
-A plugin here is not a binary homeCore unpacks and runs. It ships as a
-**hermetic artifact** — the plugin, the SDK and every dependency as wheels —
-that a **plugin runtime** installs offline and supervises. See
-`docs/pluginRuntimesPlan.md` in core for the whole design.
+| Plugin | What it brings into homeCore |
+|---|---|
+| [hc-esphome](plugins/hc-esphome) | ESPHome boards, over ESPHome's native API. [Docs](https://homecore.io/docs/plugins/esphome) |
+
+A Python plugin is not a binary that homeCore unpacks and runs. It ships as
+one self-contained file per architecture, holding the plugin, the SDK and
+every dependency as wheels. A **plugin runtime** installs it offline and keeps
+it running. Runtimes are explained at https://homecore.io/docs/plugins/runtimes,
+and the design is `docs/pluginRuntimesPlan.md` in core.
+
+To write one, start from the
+[Python SDK](https://github.com/homeCore-io/hc-plugin-sdk-py).
 
 ## Why one repository
 
-Thirteen near-identical Rust plugin repos each carried a copy of the same
-workflow and drifted, which is why they were folded into core. Standing up a
-fresh repo per Python plugin would repeat that one language later.
+The Rust plugins once lived in thirteen repositories, each with a copy of the
+same workflow, and the copies drifted. They were folded into core. A
+repository per Python plugin would repeat that mistake.
 
 ## Layout
 
@@ -21,6 +29,7 @@ plugins/
   hc-<name>/
     pyproject.toml      # [project] + [tool.homecore]
     hc_<name>/          # the package
+    ui/                 # its screens, if it has any
     tests/
 ```
 
@@ -33,7 +42,7 @@ already puts them:
 [project]
 name        = "hc-foo"
 version     = "0.2.1"
-description = "Foo lights, over the Foo cloud API"   # → the registry card
+description = "Foo lights, over the Foo cloud API"   # shown on the registry card
 
 [tool.homecore]
 id         = "plugin.foo"
@@ -44,7 +53,7 @@ min_core   = "0.3.7"     # optional: the oldest homeCore it runs on
 
 `entrypoint` is what the runtime's adapter launches as `python -m <entrypoint>
 <config>`. Every homeCore plugin, in every language, receives its config path
-as `sys.argv[1]` — `PluginBase.from_config()` reads it.
+as `sys.argv[1]`, and `PluginBase.from_config()` reads it.
 
 ## Releasing
 
@@ -53,8 +62,11 @@ artifact per architecture, **installs it offline into a clean venv and waits
 for the plugin to register** before publishing, then dispatches to the
 registry and reads the served index back.
 
-That install-and-run step is the gate. "It compiled" does not exist as a signal
-here, and a well-formed tarball proves nothing about whether the plugin starts.
+That install-and-run step is the gate. Python has no "it compiled", and a
+well-formed archive says nothing about whether the plugin starts.
+
+Every release also gets an entry in the
+[release notes](https://homecore.io/docs/release-notes).
 
 ## The interpreter is pinned centrally
 
