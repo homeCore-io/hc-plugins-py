@@ -42,6 +42,8 @@ id = "plugin.esphome"
 name = "ESPHome"
 entrypoint = "hc_esphome.plugin"
 category = "Devices"
+# Its icon in the Catalog and on the Plugins page: the ESPHome mark.
+icon = "icon.png"
 # One copy serves any number of boards, and every copy would share its
 # boards.json (data_dir_for): homeCore installs no second copy.
 single_instance = true
